@@ -122,17 +122,37 @@ class MusicService : Service() {
                 updateStatus("Connecting to Navidrome...")
                 client.ping()
                 engine.navidromeOnline = true
-                val albums = client.fetchCatalog { updateStatus("Indexed $it Navidrome songs...") }
-                updateStatus("Reading real Navidrome playlists...")
+
+                // Refresh the actual playlist list FIRST. An expensive/failed album
+                // catalog scan must not hide newly added Navidrome playlists.
+                updateStatus("Reading Navidrome playlists...")
                 val fetched = client.fetchPlaylists()
-                val combined = LinkedHashMap<String, RemoteSong>()
-                fetched.songs.forEach { combined[it.id] = it }
-                albums.forEach { combined.putIfAbsent(it.id, it) }
-                val remote = combined.values.take(10000)
-                cache.saveCatalog(remote, fetched.playlists)
-                library.setRemote(remote, fetched.playlists)
+                val quickIndex = LinkedHashMap<String, RemoteSong>()
+                fetched.songs.forEach { quickIndex[it.id] = it }
+                cache.loadCatalog().forEach { quickIndex.putIfAbsent(it.id, it) }
+                val quickSongs = quickIndex.values.take(10000)
+                cache.saveCatalog(quickSongs, fetched.playlists)
+                library.setRemote(quickSongs, fetched.playlists)
                 gatt?.broadcastLibraryChanged()
-                updateStatus("Synced ${remote.size} Navidrome songs and ${fetched.playlists.size} playlists")
+                updateStatus("Updated ${fetched.playlists.size} playlists. Scanning albums...")
+
+                // Enrich the indexed library afterwards. Keep the usable playlist
+                // update and existing offline tracks even if this phase fails.
+                try {
+                    val albums = client.fetchCatalog {
+                        updateStatus("Indexed $it songs; ${fetched.playlists.size} playlists available")
+                    }
+                    val completeIndex = LinkedHashMap<String, RemoteSong>()
+                    fetched.songs.forEach { completeIndex[it.id] = it }
+                    albums.forEach { completeIndex.putIfAbsent(it.id, it) }
+                    val remote = completeIndex.values.take(10000)
+                    cache.saveCatalog(remote, fetched.playlists)
+                    library.setRemote(remote, fetched.playlists)
+                    gatt?.broadcastLibraryChanged()
+                    updateStatus("Synced ${remote.size} Navidrome songs and ${fetched.playlists.size} playlists")
+                } catch (e: Exception) {
+                    updateStatus("Playlists synced, album indexing incomplete: ${safeError(e)}")
+                }
             } catch (e: Exception) {
                 engine.navidromeOnline = false
                 updateStatus("Navidrome sync failed: ${safeError(e)}. Previously downloaded songs remain available.")
