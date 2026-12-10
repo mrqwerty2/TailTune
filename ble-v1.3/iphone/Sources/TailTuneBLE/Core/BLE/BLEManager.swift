@@ -85,12 +85,24 @@ final class BLEManager: NSObject, ObservableObject {
   private var pending: [UInt32: PendingRequest] = [:]
 
   private var writeQueue = BLEWriteQueue()
-  private var reconnectAttempt = 0
-  private var intentionalDisconnect = false
+  private static let savedPeripheralKey = "TailTuneBLE.savedPeripheralID"
   private let defaults = UserDefaults.standard
-  private let savedPeripheralKey = "TailTuneBLE.savedPeripheralID"
+  private var reconnect: BLEReconnectPolicy
+  private var retryWork: DispatchWorkItem?
+  private var scanWork: DispatchWorkItem?
+  private var scanID: UUID?
+  private var scanTarget: UUID?
+  private var connectWork: DispatchWorkItem?
+  private var connectID: UUID?
+  private var intentionalDisconnect = false
+  private var didOfferDiscovery = false
+  private var restoredScanNeedsStopping = false
+  private var unwantedRestoredPeripherals: [CBPeripheral] = []
 
   override init() {
+    let saved = UserDefaults.standard.string(forKey: Self.savedPeripheralKey)
+      .flatMap(UUID.init(uuidString:))
+    reconnect = BLEReconnectPolicy(peripheralID: saved)
     super.init()
     central = CBCentralManager(
       delegate: self,
@@ -99,33 +111,77 @@ final class BLEManager: NSObject, ObservableObject {
     )
   }
 
+  func setForeground(_ active: Bool) {
+    guard reconnect.foreground != active else { return }
+    cancelRetry()
+    reconnect.setForeground(active)
+
+    if active {
+      resumeConnectionFlow()
+    } else {
+      let wasScanning = scanID != nil
+      stopScan()
+      connectWork?.cancel()
+      connectWork = nil
+      if wasScanning { connectionState = .idle }
+      scheduleReconnect()
+    }
+  }
+
   func scan() {
-    guard central.state == .poweredOn, peripheral == nil else { return }
+    guard reconnect.foreground, reconnect.bluetoothAvailable, peripheral == nil else { return }
+    didOfferDiscovery = true
+    cancelRetry()
+    startScan(target: nil)
+  }
+
+  private func startScan(target: UUID?) {
+    stopScan()
+    let id = UUID()
+    scanID = id
+    scanTarget = target
     candidates.removeAll()
     peripheralsByID.removeAll()
-    connectionState = .scanning
+    connectionState = target == nil ? .scanning : .reconnecting("Samsung")
     central.scanForPeripherals(
       withServices: [TailTuneBLEUUID.service],
       options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
     )
-    DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-      guard let self, self.central.isScanning else { return }
-      self.central.stopScan()
-      if self.peripheral == nil { self.connectionState = .idle }
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.scanID == id else { return }
+      self.stopScan()
+      if target != nil { self.scheduleReconnect() } else { self.connectionState = .idle }
     }
+    scanWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
+  }
+
+  private func stopScan() {
+    scanWork?.cancel()
+    scanWork = nil
+    scanID = nil
+    scanTarget = nil
+    if central.state == .poweredOn, central.isScanning { central.stopScan() }
   }
 
   func connect(to candidate: Candidate) {
-    guard let found = peripheralsByID[candidate.id] else { return }
+    guard reconnect.foreground, let found = peripheralsByID[candidate.id],
+      peripheral == nil, reconnect.bluetoothAvailable else { return }
+    intentionalDisconnect = false
     connect(found, name: candidate.name, reconnecting: false)
   }
 
-  var canDisconnect: Bool { peripheral != nil && connectionState != .disconnecting }
+  var canDisconnect: Bool {
+    if case .reconnecting = connectionState { return true }
+    return peripheral != nil && connectionState != .disconnecting
+  }
 
   func disconnect() {
     intentionalDisconnect = true
-    reconnectAttempt = 0
-    defaults.removeObject(forKey: savedPeripheralKey)
+    cancelRetry()
+    stopScan()
+    reconnect.forget()
+    defaults.removeObject(forKey: Self.savedPeripheralKey)
     guard let peripheral else {
       resetConnectionState(to: .idle, error: BLEError.disconnected)
       return
@@ -223,17 +279,49 @@ final class BLEManager: NSObject, ObservableObject {
   }
 
   private func connect(_ peripheral: CBPeripheral, name: String, reconnecting: Bool) {
-    guard self.peripheral == nil else { return }
-    central.stopScan()
-    intentionalDisconnect = false
+    guard self.peripheral == nil, reconnect.bluetoothAvailable else { return }
+    cancelRetry()
+    stopScan()
     self.peripheral = peripheral
     peripheral.delegate = self
-    lastTransportError = nil
     connectionState = reconnecting ? .reconnecting(name) : .connecting(name)
-    central.connect(peripheral, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
+
+    switch peripheral.state {
+    case .connected: beginInitialization(peripheral)
+    case .disconnecting: connectionState = .disconnecting
+    default:
+      connectID = UUID()
+      armConnectTimeout()
+      if peripheral.state != .connecting {
+        central.connect(peripheral, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
+      }
+    }
+  }
+
+  private func armConnectTimeout() {
+    connectWork?.cancel()
+    guard reconnect.foreground, let id = connectID else { return }
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.connectID == id, let current = self.peripheral else { return }
+      if current.state == .connected, self.central.state == .poweredOn {
+        self.beginInitialization(current)
+      } else {
+        self.closeConnection(current, error: BLEError.transport("Samsung did not connect in time."))
+      }
+    }
+    connectWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+  }
+
+  private func cancelConnectTimeout() {
+    connectWork?.cancel()
+    connectWork = nil
+    connectID = nil
   }
 
   private func beginInitialization(_ peripheral: CBPeripheral) {
+    guard initialization == nil, connectionState != .disconnecting else { return }
+    cancelConnectTimeout()
     let attempt = BLEInitialization(deadline: .now() + 20)
     initialization = attempt
     connectionState = .discovering(peripheral.name ?? "Samsung")
@@ -259,7 +347,8 @@ final class BLEManager: NSObject, ObservableObject {
         peripheral.state == .connected,
         try initialization?.complete(snapshot: snapshot, attempt: attempt, now: .now()) == true
       else { return }
-      reconnectAttempt = 0
+      reconnect.remember(peripheral.identifier)
+      defaults.set(peripheral.identifier.uuidString, forKey: Self.savedPeripheralKey)
       lastTransportError = nil
       connectionState = .ready(peripheral.name ?? "Samsung")
       onReady?()
@@ -274,6 +363,7 @@ final class BLEManager: NSObject, ObservableObject {
 
   private func closeConnection(_ peripheral: CBPeripheral, error: BLEError) {
     guard connectionState != .disconnecting else { return }
+    cancelConnectTimeout()
     initialization?.stop()
     if !intentionalDisconnect { lastTransportError = error.localizedDescription }
     connectionState = .disconnecting
@@ -281,29 +371,63 @@ final class BLEManager: NSObject, ObservableObject {
     central.cancelPeripheralConnection(peripheral)
   }
 
-  private func trySavedPeripheral() -> Bool {
-    guard let raw = defaults.string(forKey: savedPeripheralKey), let id = UUID(uuidString: raw)
-    else { return false }
-    guard let saved = central.retrievePeripherals(withIdentifiers: [id]).first else { return false }
-    connect(saved, name: saved.name ?? "Samsung", reconnecting: true)
-    return true
+  private func cancelRetry() {
+    retryWork?.cancel()
+    retryWork = nil
+    reconnect.cancelPending()
   }
 
-  private func scheduleReconnect(name: String) {
-    guard !intentionalDisconnect else {
-      resetConnectionState(to: .idle, error: BLEError.disconnected)
+  private func resumeConnectionFlow() {
+    guard reconnect.bluetoothAvailable else { return }
+    if let peripheral {
+      if peripheral.state == .connected {
+        beginInitialization(peripheral)
+      } else if connectID != nil, connectWork == nil {
+        armConnectTimeout()
+      }
       return
     }
-    reconnectAttempt = min(reconnectAttempt + 1, 6)
-    connectionState = .reconnecting(name)
-    let delay = min(pow(2.0, Double(reconnectAttempt - 1)), 20.0)
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-      guard let self, !self.intentionalDisconnect, self.central.state == .poweredOn else { return }
-      if !self.trySavedPeripheral() { self.scan() }
+    if reconnect.peripheralID != nil {
+      scheduleReconnect(immediate: true)
+    } else if reconnect.foreground, !didOfferDiscovery, !intentionalDisconnect {
+      scan()
+    }
+  }
+
+  private func scheduleReconnect(immediate: Bool = false, name: String = "Samsung") {
+    guard peripheral == nil, scanID == nil, !intentionalDisconnect,
+      reconnect.bluetoothAvailable, reconnect.pending == nil else { return }
+    let now = DispatchTime.now()
+    guard let retry = reconnect.schedule(now: now, immediate: immediate) else {
+      connectionState = .idle
+      return
+    }
+    if retry.deadline <= now {
+      runRetry(retry)
+    } else {
+      connectionState = .reconnecting(name)
+      let work = DispatchWorkItem { [weak self] in self?.runRetry(retry) }
+      retryWork = work
+      DispatchQueue.main.asyncAfter(deadline: retry.deadline, execute: work)
+    }
+  }
+
+  private func runRetry(_ retry: BLEReconnectPolicy.Retry) {
+    guard peripheral == nil, scanID == nil, central.state == .poweredOn,
+      reconnect.consume(retry, now: .now()) else { return }
+    retryWork = nil
+    if let saved = central.retrievePeripherals(withIdentifiers: [retry.peripheralID]).first {
+      connect(saved, name: saved.name ?? "Samsung", reconnecting: true)
+    } else if reconnect.foreground {
+      // A filtered scan can recover a known UUID that CoreBluetooth did not retrieve.
+      startScan(target: retry.peripheralID)
+    } else {
+      connectionState = .idle
     }
   }
 
   private func resetConnectionState(to state: ConnectionState, error: BLEError) {
+    cancelConnectTimeout()
     peripheral?.delegate = nil
     peripheral = nil
     initialization = nil
@@ -329,33 +453,39 @@ final class BLEManager: NSObject, ObservableObject {
 
 extension BLEManager: @preconcurrency CBCentralManagerDelegate {
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
-    switch central.state {
-    case .poweredOn:
-      if peripheral != nil { return } // restored connection: do not create a second central connection
-      connectionState = .idle
-      if !trySavedPeripheral() { scan() }
-    case .poweredOff:
-      resetConnectionState(to: .unavailable("Bluetooth is off"), error: BLEError.disconnected)
-    case .unauthorized:
-      resetConnectionState(
-        to: .unavailable("Bluetooth permission is denied"), error: BLEError.disconnected)
-    case .unsupported:
-      resetConnectionState(
-        to: .unavailable("Bluetooth LE is unavailable"), error: BLEError.disconnected)
-    case .resetting:
-      resetConnectionState(
-        to: .unavailable("Bluetooth is restarting"), error: BLEError.disconnected)
-    case .unknown:
-      connectionState = .unavailable("Checking Bluetooth…")
-    @unknown default:
-      connectionState = .unavailable("Bluetooth is unavailable")
+    if central.state == .poweredOn {
+      cleanUpRestoredOperations()
+      guard !reconnect.bluetoothAvailable else { return }
+      reconnect.setBluetoothAvailable(true)
+      if peripheral == nil { connectionState = .idle }
+      resumeConnectionFlow()
+      return
     }
+
+    let reason: String
+    switch central.state {
+    case .poweredOff: reason = "Bluetooth is off"
+    case .unauthorized: reason = "Bluetooth permission is denied"
+    case .unsupported: reason = "Bluetooth LE is unavailable"
+    case .resetting: reason = "Bluetooth is restarting"
+    case .unknown, .poweredOn: reason = "Checking Bluetooth…"
+    @unknown default: reason = "Bluetooth is unavailable"
+    }
+    // Restoration is delivered before the first powered-on update.
+    if central.state == .unknown, peripheral != nil, !reconnect.bluetoothAvailable { return }
+    reconnect.setBluetoothAvailable(false)
+    cancelRetry()
+    stopScan()
+    candidates.removeAll()
+    peripheralsByID.removeAll()
+    resetConnectionState(to: .unavailable(reason), error: BLEError.disconnected)
   }
 
   func centralManager(
     _ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
     advertisementData: [String: Any], rssi: NSNumber
   ) {
+    guard scanID != nil, central.isScanning, self.peripheral == nil else { return }
     let id = peripheral.identifier
     peripheralsByID[id] = peripheral
     let advertised = advertisementData[CBAdvertisementDataLocalNameKey] as? String
@@ -367,54 +497,71 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
       candidates.append(candidate)
     }
     candidates.sort { $0.rssi > $1.rssi }
+    if id == scanTarget {
+      connect(peripheral, name: name, reconnecting: true)
+    }
   }
 
   func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
     guard peripheral === self.peripheral, peripheral.state == .connected,
-      initialization == nil, connectionState != .disconnecting else { return }
-    defaults.set(peripheral.identifier.uuidString, forKey: savedPeripheralKey)
+      central.state == .poweredOn else { return }
+    if connectionState == .disconnecting {
+      central.cancelPeripheralConnection(peripheral)
+      return
+    }
     beginInitialization(peripheral)
   }
 
   func centralManager(
     _ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?
   ) {
-    guard peripheral === self.peripheral, peripheral.state == .disconnected else { return }
-    let name = peripheral.name ?? "Samsung"
-    if connectionState != .disconnecting { lastTransportError = error?.localizedDescription }
-    resetConnectionState(to: .reconnecting(name), error: BLEError.disconnected)
-    scheduleReconnect(name: name)
+    endConnection(peripheral, error: error)
   }
 
   func centralManager(
     _ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?
   ) {
+    endConnection(peripheral, error: error)
+  }
+
+  private func endConnection(_ peripheral: CBPeripheral, error: Error?) {
     guard peripheral === self.peripheral, peripheral.state == .disconnected else { return }
-    let name = peripheral.name ?? "Samsung"
     if connectionState != .disconnecting { lastTransportError = error?.localizedDescription }
-    resetConnectionState(to: .reconnecting(name), error: BLEError.disconnected)
-    scheduleReconnect(name: name)
+    resetConnectionState(to: .idle, error: BLEError.disconnected)
+    if central.state == .poweredOn, peripheral.identifier == reconnect.peripheralID {
+      scheduleReconnect(name: peripheral.name ?? "Samsung")
+    }
   }
 
   func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-    guard self.peripheral == nil,
-      let restored = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first
-    else { return }
-    peripheralsByID[restored.identifier] = restored
-    defaults.set(restored.identifier.uuidString, forKey: savedPeripheralKey)
-    let name = restored.name ?? "Samsung"
-    switch restored.state {
-    case .connected, .connecting, .disconnecting:
-      restored.delegate = self
-      peripheral = restored
-      if restored.state == .connected {
-        beginInitialization(restored)
-      } else {
-        connectionState = restored.state == .connecting ? .reconnecting(name) : .disconnecting
+    let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+    restoredScanNeedsStopping = central.isScanning ||
+      dict[CBCentralManagerRestoredStateScanServicesKey] != nil
+    for item in restored {
+      guard item.identifier == reconnect.peripheralID, !intentionalDisconnect else {
+        unwantedRestoredPeripherals.append(item)
+        continue
       }
-    default:
-      connect(restored, name: name, reconnecting: true)
+      guard peripheral == nil, item.state != .disconnected else { continue }
+      peripheral = item
+      item.delegate = self
+      if item.state == .disconnecting {
+        connectionState = .disconnecting
+      } else {
+        connectionState = .reconnecting(item.name ?? "Samsung")
+        if item.state == .connecting { connectID = UUID() }
+      }
     }
+    if central.state == .poweredOn { cleanUpRestoredOperations() }
+  }
+
+  private func cleanUpRestoredOperations() {
+    if restoredScanNeedsStopping { stopScan() }
+    restoredScanNeedsStopping = false
+    for item in unwantedRestoredPeripherals where item.state != .disconnected {
+      central.cancelPeripheralConnection(item)
+    }
+    unwantedRestoredPeripherals.removeAll()
   }
 }
 
@@ -463,7 +610,11 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
     else { return }
     rxCharacteristic = rx
     txCharacteristic = tx
-    peripheral.setNotifyValue(true, for: tx)
+    if tx.isNotifying {
+      beginProtocolInitialization(peripheral)
+    } else {
+      peripheral.setNotifyValue(true, for: tx)
+    }
   }
 
   func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
@@ -482,6 +633,10 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
       closeConnection(peripheral, error: BLEError.transport("TailTune BLE subscription failed."))
       return
     }
+    beginProtocolInitialization(peripheral)
+  }
+
+  private func beginProtocolInitialization(_ peripheral: CBPeripheral) {
     guard let attempt = waitingAttempt(for: .subscription, peripheral: peripheral),
       initialization?.advance(from: .subscription, attempt: attempt, now: .now()) == true
     else { return }

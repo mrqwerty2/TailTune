@@ -30,4 +30,9 @@ Track refreshes verify the previously loaded window before replacing it. A termi
 - All 34 Swift tests passed, including ten playlist-cache regressions. The full iPhone source type-checked against the iOS SDK. Independent review led to rebuilding stale or unknown-total prefixes before appending more tracks.
 - Physical BLE and SwiftUI behavior remain unverified. Protocol v1 has no playlist revision, so a same-count edit between pages can escape detection if the library change event is lost.
 
-Next issue is automatic BLE reconnection and persistent device identification.
+## Issue 05 · Automatic BLE reconnection · DONE
+
+iOS remembers the CoreBluetooth UUID after protocol readiness. Unexpected loss schedules up to six foreground retries with delays of 1, 2, 4, 8, 16, and 20 seconds. A foreground connect attempt has a ten-second deadline. Bluetooth recovery or returning to the foreground opens a fresh retry window. Disconnect cancels pending work and forgets the UUID. A bounded foreground scan can look for the saved UUID when retrieval fails. Changed device IDs require manual selection.
+
+- Background recovery uses one system-managed attempt for the saved peripheral without retry timers, scans, or periodic polling. Cached playlists remain available offline. Review addressed restoration cleanup, an already-active restored subscription, and foreground-only catalog refresh.
+- All 40 Swift tests passed, including six deterministic reconnect-policy tests. Full iPhone source type-checked against the iOS SDK. Samsung/iPhone radio cycling, callback ordering, background restoration, and reconnect timing require physical verification.

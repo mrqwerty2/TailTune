@@ -18,6 +18,8 @@ final class AppModel: ObservableObject {
   private var cancellables: Set<AnyCancellable> = []
   private var progressTimer: Timer?
   private var deviceStatusTimer: Timer?
+  private var isForeground = false
+  private var foregroundRefresh: Task<Void, Never>?
   private var localPositionMs = 0
   private var lastPositionTick = Date()
 
@@ -67,14 +69,7 @@ final class AppModel: ObservableObject {
     ble.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    ble.onReady = { [weak self] in
-      guard let self else { return }
-      Task { @MainActor in
-        guard self.ble.connectionState.isReady else { return }
-        self.startDeviceStatusTimer()
-        await self.refreshAll(refreshSelected: true)
-      }
-    }
+    ble.onReady = { [weak self] in self?.refreshForegroundSession() }
     ble.onEvent = { [weak self] event in
       self?.handle(event: event)
     }
@@ -83,8 +78,7 @@ final class AppModel: ObservableObject {
       .sink { [weak self] state in
         guard let self else { return }
         if !state.isReady {
-          self.stopProgressTimer()
-          self.stopDeviceStatusTimer()
+          self.stopForegroundRefresh()
           self.snapshot = nil
           self.queue = []
           // Keep cached playlist metadata visible while the Samsung is offline.
@@ -94,6 +88,30 @@ final class AppModel: ObservableObject {
         }
       }
       .store(in: &cancellables)
+  }
+
+  func setForeground(_ active: Bool) {
+    guard isForeground != active else { return }
+    isForeground = active
+    ble.setForeground(active)
+    if active { refreshForegroundSession() } else { stopForegroundRefresh() }
+  }
+
+  private func refreshForegroundSession() {
+    guard isForeground, ble.connectionState.isReady else { return }
+    foregroundRefresh?.cancel()
+    startDeviceStatusTimer()
+    foregroundRefresh = Task { [weak self] in
+      guard let self, self.isForeground, !Task.isCancelled else { return }
+      await self.refreshAll(refreshSelected: true)
+    }
+  }
+
+  private func stopForegroundRefresh() {
+    foregroundRefresh?.cancel()
+    foregroundRefresh = nil
+    stopProgressTimer()
+    stopDeviceStatusTimer()
   }
 
   var displayedPositionMs: Int {
@@ -112,13 +130,13 @@ final class AppModel: ObservableObject {
       async let queueValue = ble.request(
         op: "queue", args: ["offset": .int(0), "limit": .int(100)])
       let (snapshotJSON, queueJSON) = try await (snapshotValue, queueValue)
-      guard ble.connectionState.isReady else { return }
+      guard ble.connectionState.isReady, !Task.isCancelled else { return }
       snapshot = try snapshotJSON.decode(Snapshot.self)
       queue = try queueJSON.decode(TrackPage.self).items
       syncLocalProgress()
       errorMessage = snapshot?.error
     } catch {
-      errorMessage = error.localizedDescription
+      if !Task.isCancelled { errorMessage = error.localizedDescription }
     }
     await libraryRefresh
   }
@@ -344,7 +362,7 @@ final class AppModel: ObservableObject {
           syncLocalProgress()
         }
       case "queue_changed":
-        Task { @MainActor in await refreshQueue() }
+        if isForeground { Task { @MainActor in await refreshQueue() } }
       case "library_changed":
         // Reject outstanding results as soon as the server reports a library change.
         playlistCatalogRequestID = UUID()
@@ -355,7 +373,7 @@ final class AppModel: ObservableObject {
           return stale
         }
         savePlaylistCache()
-        Task { @MainActor in await refreshPlaylists() }
+        if isForeground { Task { @MainActor in await refreshPlaylists() } }
       default:
         break
       }
@@ -405,7 +423,7 @@ final class AppModel: ObservableObject {
     stopDeviceStatusTimer()
     deviceStatusTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
       Task { @MainActor in
-        guard let self, self.ble.connectionState.isReady else { return }
+        guard let self, self.isForeground, self.ble.connectionState.isReady else { return }
         await self.refreshSnapshot()
       }
     }
@@ -419,7 +437,11 @@ final class AppModel: ObservableObject {
   private func syncLocalProgress() {
     localPositionMs = snapshot?.playback.positionMs ?? 0
     lastPositionTick = Date()
-    if snapshot?.playback.isPlaying == true { startProgressTimer() } else { stopProgressTimer() }
+    if isForeground, snapshot?.playback.isPlaying == true {
+      startProgressTimer()
+    } else {
+      stopProgressTimer()
+    }
   }
 
   private func startProgressTimer() {
