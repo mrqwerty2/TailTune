@@ -74,16 +74,19 @@ final class AppModel: ObservableObject {
 
   init() {
     restorePlaylistCache()
+    ble.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
     ble.onReady = { [weak self] in
       guard let self else { return }
       Task { @MainActor in
+        guard self.ble.connectionState.isReady else { return }
         self.startDeviceStatusTimer()
         await self.refreshAll()
       }
     }
     ble.onEvent = { [weak self] event in
-      guard let self else { return }
-      Task { @MainActor in self.handle(event: event) }
+      self?.handle(event: event)
     }
 
     ble.$connectionState

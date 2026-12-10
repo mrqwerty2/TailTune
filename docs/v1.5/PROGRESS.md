@@ -9,4 +9,11 @@ The iPhone write queue drops a request's unsent frames on timeout. It also check
 - Independent diff review found no blocking defects in the timeout fix. A missing GATT acknowledgment can still stall writes until reconnection. A write error leaves a brief window for a new request while CoreBluetooth disconnects.
 - Android baseline compiled before this work and reported `NO-SOURCE` for unit tests. No Android code changed for issue 1.
 
-Next issue is readiness after protocol initialization.
+## Issue 2 · BLE protocol readiness · DONE
+
+The iPhone now waits for GATT discovery, the TX subscription, and a valid response to the existing v1 `snapshot` request. Playback and library requests are gated until Ready. Discovery and initialization share a 20-second deadline. Disconnect or setup failure clears transport state, and phase, object identity and attempt checks reject stale work. The connection screen allows cancellation during setup.
+
+- Swift host suite passed 24 tests, including five initialization regressions and the three Issue 1 queue tests. The full iPhone source type-checked against the iOS SDK. Host tests exercise the setup state machine rather than CoreBluetooth itself.
+- Independent review found two issues, corrected by sharing the setup deadline with the RPC queue and exposing cancellation during setup. On-device discovery, indication subscription, and callback ordering remain unverified.
+
+Next issue is stale Android GATT operations across reconnections.

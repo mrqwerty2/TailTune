@@ -27,10 +27,16 @@ struct ConnectionView: View {
           }
           Button("Refresh device status") { Task { await model.refreshSnapshot() } }
         }
+      }
+
+      if model.ble.canDisconnect {
         Section {
-          Button("Disconnect", role: .destructive) { model.ble.disconnect() }
+          Button(model.ble.connectionState.isReady ? "Disconnect" : "Cancel connection",
+                 role: .destructive) {
+            model.ble.disconnect()
+          }
         }
-      } else {
+      } else if model.ble.connectionState != .disconnecting {
         Section("Nearby TailTune devices") {
           if model.ble.candidates.isEmpty {
             Text("No TailTune Samsung found yet.")
