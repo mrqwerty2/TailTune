@@ -74,12 +74,11 @@ final class BLEManager: NSObject, ObservableObject {
   private var nextMessageID: UInt32 = 1
   private struct PendingRequest {
     let continuation: CheckedContinuation<JSONValue, Error>
-    let deadline: TimeInterval
+    let deadline: DispatchTime
   }
   private var pending: [UInt32: PendingRequest] = [:]
 
-  private var writeQueue: [Data] = []
-  private var writeInFlight = false
+  private var writeQueue = BLEWriteQueue()
   private var reconnectAttempt = 0
   private var intentionalDisconnect = false
   private let defaults = UserDefaults.standard
@@ -143,12 +142,12 @@ final class BLEManager: NSObject, ObservableObject {
       message, messageID: id, maxPacketBytes: packetLimit)
 
     return try await withCheckedThrowingContinuation { continuation in
-      let deadline = ProcessInfo.processInfo.systemUptime + timeout
+      let deadline = DispatchTime.now() + timeout
       pending[id] = PendingRequest(continuation: continuation, deadline: deadline)
-      writeQueue.append(contentsOf: frames)
+      writeQueue.enqueue(frames, requestID: id, deadline: deadline)
       pumpWrites(peripheral: peripheral, characteristic: rxCharacteristic)
 
-      DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+      DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
         self?.expireRequest(id: id)
       }
     }
@@ -164,16 +163,13 @@ final class BLEManager: NSObject, ObservableObject {
   }
 
   private func expireRequest(id: UInt32) {
-    guard let item = pending[id], ProcessInfo.processInfo.systemUptime >= item.deadline else {
-      return
-    }
-    pending.removeValue(forKey: id)
+    guard let item = pending.removeValue(forKey: id) else { return }
+    writeQueue.removeUnsentFrames(for: id)
     item.continuation.resume(throwing: BLEError.timeout)
   }
 
   private func pumpWrites(peripheral: CBPeripheral, characteristic: CBCharacteristic) {
-    guard !writeInFlight, let first = writeQueue.first else { return }
-    writeInFlight = true
+    guard let first = writeQueue.beginWrite(now: .now()) else { return }
     peripheral.writeValue(first, for: characteristic, type: .withResponse)
   }
 
@@ -184,7 +180,13 @@ final class BLEManager: NSObject, ObservableObject {
       if let id = probe.id {
         let response = try JSONDecoder().decode(TailTuneRPCResponse.self, from: completed.data)
         guard response.v == 1, id == completed.messageID,
-          let request = pending.removeValue(forKey: id) else { return }
+          let request = pending[id] else { return }
+        guard DispatchTime.now() < request.deadline else {
+          expireRequest(id: id)
+          return
+        }
+        pending.removeValue(forKey: id)
+        writeQueue.removeUnsentFrames(for: id)
         if response.ok {
           request.continuation.resume(returning: response.data ?? .null)
         } else {
@@ -211,8 +213,7 @@ final class BLEManager: NSObject, ObservableObject {
     rxCharacteristic = nil
     txCharacteristic = nil
     assembler.reset()
-    writeQueue.removeAll()
-    writeInFlight = false
+    writeQueue = BLEWriteQueue()
     connectionState = reconnecting ? .reconnecting(name) : .connecting(name)
     central.connect(peripheral, options: [CBConnectPeripheralOptionNotifyOnDisconnectionKey: true])
   }
@@ -244,8 +245,7 @@ final class BLEManager: NSObject, ObservableObject {
     rxCharacteristic = nil
     txCharacteristic = nil
     assembler.reset()
-    writeQueue.removeAll()
-    writeInFlight = false
+    writeQueue = BLEWriteQueue()
     connectionState = state
     if let error { failPending(with: error) }
   }
@@ -418,15 +418,14 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
     _ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?
   ) {
     guard peripheral.identifier == self.peripheral?.identifier,
-      characteristic.uuid == TailTuneBLEUUID.rx else { return }
-    writeInFlight = false
+      characteristic === rxCharacteristic, writeQueue.acknowledgeWrite() else { return }
     if let error {
       lastTransportError = error.localizedDescription
+      writeQueue = BLEWriteQueue()
       failPending(with: BLEError.transport(error.localizedDescription))
       central.cancelPeripheralConnection(peripheral)
       return
     }
-    if !writeQueue.isEmpty { writeQueue.removeFirst() }
     if let rxCharacteristic { pumpWrites(peripheral: peripheral, characteristic: rxCharacteristic) }
   }
 }
