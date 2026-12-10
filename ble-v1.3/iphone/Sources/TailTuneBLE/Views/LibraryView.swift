@@ -86,11 +86,13 @@ private struct PlaylistDetailView: View {
         }
         if model.playlistHasMore {
           Button("Load more songs") { Task { await model.loadMorePlaylist() } }
-            .disabled(!model.ble.connectionState.isReady)
+            .disabled(!model.ble.connectionState.isReady || model.playlistIsRefreshing)
         }
       }
     }
     .navigationTitle(playlist.name)
     .task { await model.loadPlaylist(playlist) }
+    .refreshable { await model.loadPlaylist(playlist, forceRefresh: true) }
+    .onDisappear { model.closePlaylist(playlist.id) }
   }
 }

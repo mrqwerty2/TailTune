@@ -23,4 +23,11 @@ Requests, partial assemblies, queued events, and indications belong to the sessi
 - Android debug APK assembled and all five GATT session regressions passed. Independent review led to explicit client cancellation before GATT shutdown and moving the registration wait outside the transport lock.
 - Physical Samsung testing remains pending for rapid same-address reconnection, callback delivery and timeout recovery, and offline playback continuity during BLE recovery. Android's address-only link callbacks depend on platform delivery order. A playback command already dispatched to the engine can finish after disconnect.
 
-Next issue is stale cached tracks after playlist shortening.
+## Issue 04 · Playlist cache refresh · DONE
+
+Track refreshes verify the previously loaded window before replacing it. A terminal page removes outdated tracks, including when the playlist is empty. A failed or interrupted refresh keeps the saved window. Complete catalog refreshes preserve server order and prune deleted playlist entries. Request generations reject superseded results, and the v1.4 cache file remains readable.
+
+- All 34 Swift tests passed, including ten playlist-cache regressions. The full iPhone source type-checked against the iOS SDK. Independent review led to rebuilding stale or unknown-total prefixes before appending more tracks.
+- Physical BLE and SwiftUI behavior remain unverified. Protocol v1 has no playlist revision, so a same-count edit between pages can escape detection if the library change event is lost.
+
+Next issue is automatic BLE reconnection and persistent device identification.
