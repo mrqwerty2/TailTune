@@ -16,4 +16,11 @@ The iPhone now waits for GATT discovery, the TX subscription, and a valid respon
 - Swift host suite passed 24 tests, including five initialization regressions and the three Issue 1 queue tests. The full iPhone source type-checked against the iOS SDK. Host tests exercise the setup state machine rather than CoreBluetooth itself.
 - Independent review found two issues, corrected by sharing the setup deadline with the RPC queue and exposing cancellation during setup. On-device discovery, indication subscription, and callback ordering remain unverified.
 
-Next issue is stale Android GATT operations across reconnections.
+## Issue 03 · Android GATT session isolation · DONE
+
+Requests, partial assemblies, queued events, and indications belong to the session that received or produced them. Disconnect invalidates pending work. An indication awaiting acknowledgment retains its slot across reconnect so a late callback cannot complete a newer send. An eight-second callback timeout closes and reopens only the BLE transport, leaving the playback service running.
+
+- Android debug APK assembled and all five GATT session regressions passed. Independent review led to explicit client cancellation before GATT shutdown and moving the registration wait outside the transport lock.
+- Physical Samsung testing remains pending for rapid same-address reconnection, callback delivery and timeout recovery, and offline playback continuity during BLE recovery. Android's address-only link callbacks depend on platform delivery order. A playback command already dispatched to the engine can finish after disconnect.
+
+Next issue is stale cached tracks after playlist shortening.
