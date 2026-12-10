@@ -36,3 +36,13 @@ iOS remembers the CoreBluetooth UUID after protocol readiness. Unexpected loss s
 
 - Background recovery uses one system-managed attempt for the saved peripheral without retry timers, scans, or periodic polling. Cached playlists remain available offline. Review addressed restoration cleanup, an already-active restored subscription, and foreground-only catalog refresh.
 - All 40 Swift tests passed, including six deterministic reconnect-policy tests. Full iPhone source type-checked against the iOS SDK. Samsung/iPhone radio cycling, callback ordering, background restoration, and reconnect timing require physical verification.
+
+## Issue #07 · Automatic Boot Recovery · P0 · BACKLOG
+
+Wait for the current task to finish and for Issue #07 to be selected before implementation.
+
+- Start TailTune’s supported BLE service after Samsung reboots, including after battery depletion, through `BOOT_COMPLETED` and the appropriate manifest permissions. Add a persistent **Start on Boot** setting enabled by default.
+- Investigate Direct Boot and document what can run before first unlock. Respect foreground-service start and service-type restrictions for the Galaxy M30s Android version and the app’s target SDK. Resume advertising when Bluetooth becomes available so the iPhone can reconnect without opening TailTune on Samsung. Keep a single service instance and GATT server.
+- Periodically save the playback queue, last track, and position so they can survive unexpected power loss. Restore available state from the existing offline library where supported, with playback paused by default. Recovery must work without Wi-Fi, mobile data, or Navidrome.
+- Add targeted regression tests for startup policy, the setting, delayed Bluetooth availability, duplicate startup, and offline playback-state restoration. Record physical checks for reboot after battery depletion, first unlock, iPhone reconnection without opening the Samsung app, and paused playback restoration with networking disabled.
+- Preserve app data, downloaded songs, signing keys, ADB authorizations, and scrcpy access. Use supported Android APIs, keep device security and screen-lock settings intact, and obtain approval before rebooting the physical Samsung.
