@@ -21,6 +21,14 @@ struct BLEReconnectPolicy {
     self.peripheralID = peripheralID
   }
 
+  func matchesRemembered(_ id: UUID) -> Bool {
+    peripheralID == id
+  }
+
+  var foregroundDiscoveryTarget: UUID? {
+    foreground && bluetoothAvailable ? peripheralID : nil
+  }
+
   mutating func remember(_ id: UUID) {
     peripheralID = id
     attempts = 0

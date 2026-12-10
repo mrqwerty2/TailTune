@@ -3,6 +3,12 @@ import SwiftUI
 struct ConnectionView: View {
   @EnvironmentObject private var model: AppModel
 
+  private var disconnectLabel: String {
+    if model.ble.connectionState.isReady { return "Disconnect and forget" }
+    if model.ble.canForgetRememberedDevice { return "Forget saved Samsung" }
+    return model.ble.hasRememberedDevice ? "Cancel and forget saved Samsung" : "Cancel connection"
+  }
+
   var body: some View {
     List {
       Section("Status") {
@@ -29,14 +35,13 @@ struct ConnectionView: View {
         }
       }
 
-      if model.ble.canDisconnect {
+      if model.ble.canDisconnect || model.ble.canForgetRememberedDevice {
         Section {
-          Button(model.ble.connectionState.isReady ? "Disconnect" : "Cancel connection",
-                 role: .destructive) {
-            model.ble.disconnect()
-          }
+          Button(disconnectLabel, role: .destructive) { model.ble.disconnect() }
         }
-      } else if model.ble.connectionState != .disconnecting {
+      }
+
+      if !model.ble.canDisconnect && model.ble.connectionState != .disconnecting {
         Section("Nearby TailTune devices") {
           if model.ble.candidates.isEmpty {
             Text("No TailTune Samsung found yet.")

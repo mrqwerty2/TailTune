@@ -37,6 +37,13 @@ iOS remembers the CoreBluetooth UUID after protocol readiness. Unexpected loss s
 - Background recovery uses one system-managed attempt for the saved peripheral without retry timers, scans, or periodic polling. Cached playlists remain available offline. Review addressed restoration cleanup, an already-active restored subscription, and foreground-only catalog refresh.
 - All 40 Swift tests passed, including six deterministic reconnect-policy tests. Full iPhone source type-checked against the iOS SDK. Samsung/iPhone radio cycling, callback ordering, background restoration, and reconnect timing require physical verification.
 
+## Issue 06 · Remember the Samsung · DONE
+
+TailTune stores the CoreBluetooth UUID after protocol readiness using the existing local preferences key. Launch, CoreBluetooth restoration, and foreground fallback scanning match that exact UUID. Invalid values behave like a missing device. To replace an outdated identity, forget the saved Samsung or manually select another device and let setup complete.
+
+- All 45 Swift tests passed, including five new tests for legacy storage, reopen, exact-match fallback, invalid values, and changing or forgetting a device. The full iPhone source type-checked against the iOS SDK.
+- Independent review clarified when cancelling also forgets the saved device. Physical-device app relaunch, restoration, and stale-identifier recovery remain unverified.
+
 ## Issue #07 · Automatic Boot Recovery · P0 · BACKLOG
 
 Wait for the current task to finish and for Issue #07 to be selected before implementation.
