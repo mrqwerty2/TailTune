@@ -4,7 +4,7 @@
 
 The Samsung/Android device handles Navidrome synchronization, downloads and audio playback. The iPhone acts as a lightweight SwiftUI remote for the library, playlists, queue and playback controls. **Audio does not travel over BLE**: headphones and speakers remain connected to the Android phone.
 
-> **Project status:** The BLE/Navidrome edition is **v1.3 beta**. TailTune v1.4 playlist caching is being developed separately. The earlier v0.6 Wi-Fi/WebSocket edition is retained as legacy code. A successful build does not by itself mean both phones have been updated or all device-level scenarios have been tested.
+> **v1.5.0 development preview.** The Connectivity Update improves BLE reconnection, offline playback, playlist caching, and device diagnostics. Automatic boot recovery and physical-device acceptance are still open. See the [release notes](docs/releases/v1.5.0.md) and [acceptance checklist](docs/v1.5/TEST_MATRIX.md).
 
 ## How it works
 
@@ -41,18 +41,19 @@ The Samsung/Android device handles Navidrome synchronization, downloads and audi
 | [`app/`](app/) and [`ios/`](ios/) | Earlier v0.6 Android and iOS networking-based implementations, retained for reference. |
 | [`.github/workflows/`](.github/workflows/) | Android build, legacy iOS quality gate and BLE Swift protocol checks. |
 
-**Do not confuse** the old `ios/` XcodeGen project with the BLE iPhone app at `ble-v1.3/iphone/`. The legacy iOS quality gate does **not** compile the full BLE iPhone app; verify that app with `xtool dev` on a configured Linux development machine.
+The legacy iOS quality gate builds the XcodeGen project under `ios/`. The BLE remote under `ble-v1.3/iphone/` has separate protocol tests and a full build using xtool.
 
 ## Features in the BLE/Navidrome edition
 
 - Android music playback with Navidrome/Subsonic-compatible library and playlist integration.
 - Offline-first Android downloads/cache; the phone owning playback can keep playing available local tracks without an active Navidrome connection.
-- iPhone SwiftUI remote over BLE for browsing, queues, playback and volume controls.
+- iPhone SwiftUI remote over BLE with protocol readiness, remembered Samsung reconnection, and bounded retries for dropped links.
+- On-device diagnostics for BLE state, request activity, battery, network and app versions, with a sanitized copy option.
 - BLE requests for playlist listing and paginated playlist tracks.
 - Android device status surfaced to the remote (availability depends on device permissions and runtime state).
 - Android Keystore-based handling of saved Navidrome credentials.
 
-**In progress (v1.4 branch):** faster playlist reopening, iPhone-side metadata caching and refresh logic. Do not assume these changes are in a release until the feature branch is merged and tested on-device.
+The iPhone preserves the v1.4 playlist cache and refreshes previously loaded pages before replacing them. The [BLE protocol notes](ble-v1.3/PROTOCOL.md) describe compatibility and device status fields.
 
 ## Requirements
 
@@ -75,16 +76,16 @@ To update an existing installation, **the new APK must use the same Android sign
 
 Do not modify an existing Samsung phone's ADB, scrcpy or TailTune setup simply to test a new APK.
 
-## Quick start — iPhone / Ubuntu
+## Build the iPhone remote on Ubuntu
+
+With xtool and its Darwin SDK configured, build the full unsigned app from the BLE project directory.
 
 ```bash
 cd ble-v1.3/iphone
-xtool dev
+xtool dev build
 ```
 
-`xtool dev` builds, provisions, signs and installs the SwiftUI remote onto the connected iPhone when the developer environment is configured. Use the current project directory, not a historical extracted ZIP folder. Keep the original bundle identifier and compatible signing configuration to preserve app data during updates.
-
-**Installing code is a separate step from pushing it to GitHub.** GitHub source changes do not automatically update either phone.
+`xtool dev build` defaults to an unsigned app bundle. The separate `xtool dev` command installs and runs the app on a connected iPhone. An in-place update requires the existing bundle identifier and compatible signing.
 
 ## Connect the phones
 
@@ -99,14 +100,14 @@ xtool dev
 ```bash
 # iPhone BLE protocol tests (runs on Linux or macOS)
 cd ble-v1.3/iphone/protocol-tests
-swift test
+swift test --scratch-path "$(mktemp -d /tmp/tailtune-protocol.XXXXXX)"
 
 # Android checks (with SDK configured)
 cd ../../samsung
 ./gradlew --no-daemon testDebugUnitTest assembleDebug
 ```
 
-GitHub Actions provides an Android quality gate, legacy iOS quality gate and Swift BLE protocol tests. A passing set of checks **does not** replace an on-device BLE interaction test or a full build of `ble-v1.3/iphone/`.
+GitHub Actions runs the Android quality gate, legacy iOS quality gate, and Swift BLE protocol tests. The acceptance checklist covers full BLE app compilation and physical-device checks.
 
 ## Security and data preservation
 
@@ -128,7 +129,7 @@ The BLE/Navidrome beta release and any attached Samsung APKs are published under
 
 - **`main`**: publicly documented, merged project source.
 - **`import-ble-v1.3`**: original import of Android/iPhone BLE code and CI corrections (historical working branch).
-- **`feature/v1.4-fast-playlists`**: work in progress; separate review and physical-device verification required.
+- **`feature/v1.5-ble-reliability`** develops The Connectivity Update.
 - **Releases**: created explicitly through GitHub tags. A GitHub Actions artifact is **not** automatically a downloadable release asset.
 
 Beta APKs, when attached, are **testing builds rather than guaranteed drop-in upgrades** until stable release signing is established. iOS installations built with xtool require the developer's own provisioning/signing.

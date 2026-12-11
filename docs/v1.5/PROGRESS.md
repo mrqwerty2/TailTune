@@ -81,3 +81,12 @@ The iPhone Bluetooth screen links to diagnostics for the current app session. It
 
 - All 60 Swift and 26 Android host tests passed, including five new tests for diagnostic updates, history limits and sanitized export. Android built the debug APK, and the full iPhone source type-checked against the iOS SDK. Independent review led to reporting an incompatible protocol response immediately instead of letting it become a timeout.
 - Physical checks remain for live connection counters, app versions over BLE, and copying and pasting the report on iPhone.
+
+## Issue 12 · Release preparation · BLOCKED
+
+Version metadata, local integration verification, and draft PR materials are complete. Automatic Boot Recovery (Issue #07) remains a P0 backlog item, and the physical-device acceptance checklist is open. The BLE service can recover a radio toggle while it is running. This recovery does not start TailTune after reboot.
+
+- Independent integration review led to cancellation and a 24-request limit on iPhone, recovery from a missing write acknowledgment, a bounded per-connection duplicate-ID window on Android, and serialized GATT registration and teardown. The review also confirmed the boot recovery gap.
+- All 27 Android unit tests and 62 Swift host tests passed. Android produced a verified debug APK with package `dev.tailtune.standalone`, version 1.5.0 and version code 6. Swift tests ran in external scratch directories. `xtool dev build` produced the full unsigned arm64 iPhone app with bundle ID `dev.mahimn.tailtuneble`, version 1.5.0 and build 6.
+- The v1.4 cache compatibility test passed. Navidrome client, cache, library and credential source files match the v1.4 base. Offline queue and audio-focus host tests passed. End-to-end verification of all three remains part of device acceptance.
+- The previous macOS Swift workflow failed on a one-nanosecond assertion that could round to the same Darwin clock tick. The revised test checks one millisecond before the deadline and at the exact deadline. See the [acceptance checklist](TEST_MATRIX.md) and [draft release notes](../releases/v1.5.0.md).

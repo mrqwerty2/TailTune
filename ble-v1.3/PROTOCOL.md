@@ -27,3 +27,11 @@ An absent or unrecognized availability value means the information is unavailabl
 ## App versions
 
 Samsung includes its Gradle `versionName` as the optional `device.appVersion` field in snapshots and state events. Older peers may omit it. The iPhone diagnostics report accepts only a numeric three-component version and shows unknown when the field is absent or malformed.
+
+## Connection and request lifecycle
+
+The iPhone reports Ready after discovering the service and characteristics, subscribing to TX, and decoding a successful v1 `snapshot` response. Application requests wait for Ready.
+
+Request IDs are in the range `1...0x7fffffff` and match the frame and JSON envelope. The client accepts up to 24 pending requests. A timeout or task cancellation discards unsent frames. If a write receives no acknowledgment after eight seconds, the client closes the link and recovers through its reconnect policy. A command already delivered may execute, and playback commands are never automatically replayed.
+
+Samsung ignores duplicates among the most recent 256 claimed request IDs in each GATT connection. Disconnect discards that history and queued work. Pushed events continue to use the high-bit message ID range.
