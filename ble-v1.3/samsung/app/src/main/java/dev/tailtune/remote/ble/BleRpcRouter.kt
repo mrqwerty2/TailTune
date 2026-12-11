@@ -3,8 +3,7 @@ package dev.tailtune.remote.ble
 import org.json.JSONObject
 
 class TailTuneBleRpcRouter(private val api: TailTuneBleApi) {
-    fun handle(message: ByteArray): ByteArray {
-        var requestId = 0L
+    fun handle(requestId: Long, message: ByteArray): ByteArray {
         return try {
             if (message.size > TailTuneBleConstants.MAX_MESSAGE_BYTES) {
                 throw RpcException("message_too_large", "Request is too large")
@@ -15,8 +14,9 @@ class TailTuneBleRpcRouter(private val api: TailTuneBleApi) {
                 throw RpcException("bad_version", "Unsupported protocol version")
             }
             if (!request.has("id")) throw RpcException("missing_id", "Request id is required")
-            requestId = request.getLong("id")
-            if (requestId !in 0..0xffff_ffffL) throw RpcException("bad_id", "Invalid request id")
+            if (requestId !in 1..0x7fff_ffffL || request.getLong("id") != requestId) {
+                throw RpcException("bad_id", "Request id does not match its BLE frame")
+            }
             val op = request.optString("op", "")
             if (op.isBlank()) throw RpcException("missing_op", "Operation is required")
             val args = request.optJSONObject("args") ?: JSONObject()

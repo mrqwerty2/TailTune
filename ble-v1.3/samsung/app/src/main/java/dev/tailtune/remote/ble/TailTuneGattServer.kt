@@ -65,6 +65,7 @@ class TailTuneGattServer(
     private val nextEventMessageId = AtomicLong(0x8000_0000L)
 
     private val lock = Any()
+    private val registrationLock = Any()
     private val handler = Handler(Looper.getMainLooper())
     private var generation: Generation? = null
 
@@ -73,8 +74,10 @@ class TailTuneGattServer(
         data class Unavailable(val reason: String) : StartResult()
     }
 
+    fun start(): StartResult = synchronized(registrationLock) { startRegistration() }
+
     @SuppressLint("MissingPermission")
-    fun start(): StartResult {
+    private fun startRegistration(): StartResult {
         val next = synchronized(lock) {
             if (closed.get()) return StartResult.Unavailable("BLE server is closed")
             if (generation != null) return StartResult.Started
@@ -324,6 +327,10 @@ class TailTuneGattServer(
         }
     }
 
+    fun stop() {
+        synchronized(lock) { generation?.let(::release) }
+    }
+
     override fun close() {
         synchronized(lock) {
             if (!closed.compareAndSet(false, true)) return
@@ -375,8 +382,8 @@ class TailTuneGattServer(
             val (messageId, request) = session.assembler.ingest(packet) ?: return
             // Claim the request under the same lock used for disconnect. The router itself can
             // wait for the playback thread, so never hold the transport lock while calling it.
-            if (!isCurrent(current, session)) return
-            val response = router.handle(request)
+            if (!isCurrent(current, session) || !session.claimRequest(messageId)) return
+            val response = router.handle(messageId, request)
             enqueueResponse(current, session, messageId, response)
         } catch (failure: Exception) {
             Log.w(TAG, "Rejected BLE packet: ${failure.message}")

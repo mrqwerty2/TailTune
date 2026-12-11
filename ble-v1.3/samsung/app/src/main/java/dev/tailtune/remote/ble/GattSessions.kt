@@ -7,6 +7,16 @@ internal class GattSessions<D> {
     class Session<D>(val address: String, val device: D) {
         // Used only by the RPC worker.
         val assembler = TailTuneBleMessageAssembler()
+        private val recentRequests = linkedSetOf<Long>()
+
+        fun claimRequest(id: Long): Boolean {
+            if (!recentRequests.add(id)) return false
+            if (recentRequests.size > 256) {
+                recentRequests.remove(recentRequests.first())
+            }
+            return true
+        }
+
         var mtu = 23
         var subscribed = false
         internal val outgoing = ArrayDeque<ByteArray>()

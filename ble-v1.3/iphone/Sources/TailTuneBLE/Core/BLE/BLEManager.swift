@@ -59,6 +59,7 @@ final class BLEManager: NSObject, ObservableObject {
     case notReady
     case encodeFailed
     case timeout
+    case requestQueueFull
     case disconnected
     case transport(String)
     case protocolError(String)
@@ -68,6 +69,7 @@ final class BLEManager: NSObject, ObservableObject {
       case .notReady: return "TailTune is not connected."
       case .encodeFailed: return "Could not encode the BLE request."
       case .timeout: return "The Samsung did not respond in time."
+      case .requestQueueFull: return "Too many BLE requests are pending."
       case .disconnected: return "Bluetooth disconnected before the request completed."
       case .transport(let message): return message
       case .protocolError(let message): return message
@@ -93,14 +95,18 @@ final class BLEManager: NSObject, ObservableObject {
   private var txCharacteristic: CBCharacteristic?
   private let assembler = TailTuneMessageAssembler()
 
+  private static let pendingRequestLimit = 24
   private var nextMessageID: UInt32 = 1
   private struct PendingRequest {
     let continuation: CheckedContinuation<JSONValue, Error>
     let deadline: DispatchTime
+    let cancellation: BLERequestCancellation
+    let timeout: DispatchWorkItem
   }
   private var pending: [UInt32: PendingRequest] = [:]
 
   private var writeQueue = BLEWriteQueue()
+  private var writeWatchdog: DispatchWorkItem?
   private let rememberedPeripheral: RememberedPeripheral
   private var reconnect: BLEReconnectPolicy
   private var retryWork: DispatchWorkItem?
@@ -269,6 +275,8 @@ final class BLEManager: NSObject, ObservableObject {
     guard let peripheral, peripheral.state == .connected, let rxCharacteristic else {
       throw BLEError.notReady
     }
+    try Task.checkCancellation()
+    guard pending.count < Self.pendingRequestLimit else { throw BLEError.requestQueueFull }
     let id = allocateMessageID()
     let request = TailTuneRPCRequest(id: id, op: op, args: args)
     let message: Data
@@ -279,13 +287,21 @@ final class BLEManager: NSObject, ObservableObject {
     let frames = try TailTuneFrameCodec.encodeMessage(
       message, messageID: id, maxPacketBytes: packetLimit)
 
-    return try await withCheckedThrowingContinuation { continuation in
-      pending[id] = PendingRequest(continuation: continuation, deadline: deadline)
-      writeQueue.enqueue(frames, requestID: id, deadline: deadline)
-      pumpWrites(peripheral: peripheral, characteristic: rxCharacteristic)
-
-      DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
-        self?.expireRequest(id: id)
+    let cancellation = BLERequestCancellation()
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      return try await withCheckedThrowingContinuation { continuation in
+        let timeout = DispatchWorkItem { [weak self] in self?.expireRequest(id: id) }
+        pending[id] = PendingRequest(
+          continuation: continuation, deadline: deadline, cancellation: cancellation, timeout: timeout)
+        writeQueue.enqueue(frames, requestID: id, deadline: deadline, cancellation: cancellation)
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: timeout)
+        pumpWrites(peripheral: peripheral, characteristic: rxCharacteristic)
+      }
+    } onCancel: {
+      cancellation.cancel()
+      Task { @MainActor [weak self] in
+        self?.removePendingRequest(id: id)?.continuation.resume(throwing: CancellationError())
       }
     }
   }
@@ -299,15 +315,35 @@ final class BLEManager: NSObject, ObservableObject {
     } while true
   }
 
-  private func expireRequest(id: UInt32) {
-    guard let item = pending.removeValue(forKey: id) else { return }
+  private func removePendingRequest(id: UInt32) -> PendingRequest? {
+    guard let item = pending.removeValue(forKey: id) else { return nil }
+    item.timeout.cancel()
     writeQueue.removeUnsentFrames(for: id)
-    recordFailure(.requestTimeout)
-    item.continuation.resume(throwing: BLEError.timeout)
+    return item
+  }
+
+  private func expireRequest(id: UInt32) {
+    guard let item = removePendingRequest(id: id) else { return }
+    if item.cancellation.isCancelled {
+      item.continuation.resume(throwing: CancellationError())
+    } else {
+      recordFailure(.requestTimeout)
+      item.continuation.resume(throwing: BLEError.timeout)
+    }
   }
 
   private func pumpWrites(peripheral: CBPeripheral, characteristic: CBCharacteristic) {
-    guard let first = writeQueue.beginWrite(now: .now()) else { return }
+    guard let first = writeQueue.beginWrite(now: .now()),
+      let deadline = writeQueue.acknowledgementDeadline else { return }
+    let watchdog = DispatchWorkItem { [weak self, weak peripheral, weak characteristic] in
+      guard let self, let peripheral, let characteristic,
+        self.peripheral === peripheral, self.rxCharacteristic === characteristic,
+        self.writeQueue.acknowledgementDeadline == deadline else { return }
+      // CoreBluetooth acknowledgments carry no frame ID. Reset the link before sending again.
+      self.closeConnection(peripheral, failure: .writeTimeout)
+    }
+    writeWatchdog = watchdog
+    DispatchQueue.main.asyncAfter(deadline: deadline, execute: watchdog)
     peripheral.writeValue(first, for: characteristic, type: .withResponse)
   }
 
@@ -322,8 +358,11 @@ final class BLEManager: NSObject, ObservableObject {
           expireRequest(id: id)
           return
         }
-        pending.removeValue(forKey: id)
-        writeQueue.removeUnsentFrames(for: id)
+        _ = removePendingRequest(id: id)
+        if request.cancellation.isCancelled {
+          request.continuation.resume(throwing: CancellationError())
+          return
+        }
         guard response.v == TailTuneRPCRequest.supportedVersion else {
           let failure = ConnectionDiagnostics.Failure.unsupportedProtocol
           if let peripheral, !connectionState.isReady {
@@ -524,6 +563,8 @@ final class BLEManager: NSObject, ObservableObject {
     rxCharacteristic = nil
     txCharacteristic = nil
     assembler.reset()
+    writeWatchdog?.cancel()
+    writeWatchdog = nil
     writeQueue = BLEWriteQueue()
     failPending(with: error)
   }
@@ -531,7 +572,10 @@ final class BLEManager: NSObject, ObservableObject {
   private func failPending(with error: Error) {
     let requests = pending.values
     pending.removeAll()
-    for request in requests { request.continuation.resume(throwing: error) }
+    for request in requests {
+      request.timeout.cancel()
+      request.continuation.resume(throwing: request.cancellation.isCancelled ? CancellationError() : error)
+    }
   }
 }
 
@@ -748,6 +792,8 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
   ) {
     guard peripheral === self.peripheral, peripheral.state == .connected,
       characteristic === rxCharacteristic, writeQueue.acknowledgeWrite() else { return }
+    writeWatchdog?.cancel()
+    writeWatchdog = nil
     if error != nil {
       closeConnection(peripheral, failure: .writeFailed)
       return

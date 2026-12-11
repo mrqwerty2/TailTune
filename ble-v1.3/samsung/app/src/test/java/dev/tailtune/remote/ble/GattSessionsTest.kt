@@ -14,6 +14,20 @@ class GattSessionsTest {
     private fun frame(value: Int) = byteArrayOf(value.toByte())
 
     @Test
+    fun completedRequestIdsAreBoundedAndScopedToOneConnection() {
+        val old = subscribe()
+        assertTrue(old.claimRequest(1))
+        assertFalse(old.claimRequest(1))
+        for (id in 2L..257L) assertTrue(old.claimRequest(id))
+        assertFalse(old.claimRequest(257))
+        assertTrue(old.claimRequest(1))
+
+        sessions.disconnect("phone")
+        val current = subscribe()
+        assertTrue(current.claimRequest(257))
+    }
+
+    @Test
     fun disconnectInvalidatesCapturedRequestsEventsAndPartialAssemblies() {
         val old = subscribe()
         val packets = TailTuneBleFrameCodec.encodeMessage(ByteArray(16), 42L, 20)

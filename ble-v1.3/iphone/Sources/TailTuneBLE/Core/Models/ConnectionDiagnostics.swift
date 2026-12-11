@@ -41,6 +41,7 @@ struct ConnectionDiagnostics {
     case unsupportedProtocol = "Unsupported protocol version"
     case receiveFailed = "BLE receive failed"
     case writeFailed = "BLE write failed"
+    case writeTimeout = "BLE write acknowledgment timed out"
   }
 
   struct ErrorEntry: Equatable {

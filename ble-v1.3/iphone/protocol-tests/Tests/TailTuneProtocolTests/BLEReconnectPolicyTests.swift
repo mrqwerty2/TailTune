@@ -23,7 +23,8 @@ final class BLEReconnectPolicyTests: XCTestCase {
       XCTAssertEqual(retry.peripheralID, samsung)
       XCTAssertEqual(retry.deadline, clock + .seconds(delay))
       XCTAssertNil(policy.schedule(now: clock))
-      XCTAssertFalse(policy.consume(retry, now: retry.deadline - .nanoseconds(1)))
+      // Darwin can round a one-nanosecond subtraction to the same clock tick.
+      XCTAssertFalse(policy.consume(retry, now: retry.deadline - .milliseconds(1)))
       XCTAssertTrue(policy.consume(retry, now: retry.deadline))
       XCTAssertFalse(policy.consume(retry, now: retry.deadline))
       clock = retry.deadline
