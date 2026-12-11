@@ -3,18 +3,21 @@ package dev.tailtune.standalone
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.AudioFocusRequest
 import android.media.MediaPlayer
+import android.net.ConnectivityManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import java.io.File
 import org.json.JSONObject
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 
 /** All MediaPlayer interactions are serialized on a dedicated Looper; never block a BLE binder callback. */
 class PlaybackEngine(
@@ -28,15 +31,23 @@ class PlaybackEngine(
     private val audio = context.getSystemService(AudioManager::class.java)
     private var player: MediaPlayer? = null
     private var prepared = false
-    private var wantsToPlay = false
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private val audioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+    private var focusRequest: AudioFocusRequest? = null
+    private val focus = PlaybackFocus(::requestAudioFocus, ::abandonAudioFocus)
+    private var advancePlan: PlaybackAdvance? = null
     private var queue: MutableList<LocalSong> = mutableListOf()
     private var index = -1
     private var revision = 0
     private var shuffle = false
-    private var repeat = "off"
+    private var repeat = RepeatMode.OFF
     private var failure: String? = null
     private var requestVersion = 0L
-    private var loading = false
+    private val download = PlaybackDownload()
+    private var downloadTimer: Runnable? = null
     @Volatile var navidromeOnline: Boolean = false
     @Volatile private var closed = false
 
@@ -44,115 +55,234 @@ class PlaybackEngine(
         if (closed) throw IllegalStateException("Player stopped")
         if (Looper.myLooper() == thread.looper) return block()
         val result = CompletableFuture<T>()
-        handler.post {
-            try { result.complete(block()) }
-            catch (e: Exception) { result.completeExceptionally(e) }
+        val accepted = handler.post {
+            try {
+                check(!closed) { "Player stopped" }
+                result.complete(block())
+            } catch (e: Exception) {
+                result.completeExceptionally(e)
+            }
         }
+        check(accepted) { "Player stopped" }
         return result.get(8, TimeUnit.SECONDS)
     }
 
     private fun active(): LocalSong? = queue.getOrNull(index)
     private fun notifyChange() { changed() }
 
+    private fun requestAudioFocus(): Boolean {
+        lateinit var request: AudioFocusRequest
+        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(audioAttributes)
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener({ change ->
+                if (closed || focusRequest !== request) return@setOnAudioFocusChangeListener
+                when (change) {
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        focus.gain()
+                        startPreparedAudio()
+                    }
+                    AudioManager.AUDIOFOCUS_LOSS -> pausePlayback()
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                        focus.loseTransiently()
+                        pauseAudio()
+                    }
+                }
+                notifyChange()
+            }, handler)
+            .build()
+        if (audio.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            failure = "Audio focus is unavailable. Try Play again."
+            return false
+        }
+        focusRequest = request
+        return true
+    }
+
+    private fun abandonAudioFocus() {
+        val request = focusRequest ?: return
+        focusRequest = null
+        audio.abandonAudioFocusRequest(request)
+    }
+
+    private fun startPreparedAudio() {
+        if (!prepared || !focus.wantsPlayback) return
+        val mp = player ?: return
+        try {
+            if (focus.canStart() && !mp.isPlaying) mp.start()
+        } catch (_: IllegalStateException) {
+            failTrack("Could not start audio")
+        }
+    }
+
+    private fun pauseAudio() {
+        if (!prepared) return
+        try {
+            player?.let { if (it.isPlaying) it.pause() }
+        } catch (_: IllegalStateException) {
+            failTrack("Could not pause audio")
+        }
+    }
+
+    private fun pausePlayback() {
+        focus.pause()
+        pauseAudio()
+    }
+
+    private fun hasNetwork(): Boolean = connectivity.activeNetwork != null
+
+    private fun releasePlayer() {
+        val old = player
+        player = null
+        prepared = false
+        runCatching { old?.release() }
+    }
+
+    private fun startSelection(newIndex: Int) {
+        advancePlan = null
+        focus.play()
+        startAt(newIndex)
+    }
+
     private fun startAt(newIndex: Int) {
         val song = queue.getOrNull(newIndex) ?: return
         index = newIndex
-        requestVersion++
-        val expectedVersion = requestVersion
-        prepared = false
-        loading = false
-        wantsToPlay = true
+        val expectedVersion = ++requestVersion
+        releasePlayer()
+        cancelDownloadTimer()
+        download.cancel()
         failure = null
-        // Silence the previous track immediately instead of playing it during a new download.
-        runCatching { player?.reset() }
         revision++
-        notifyChange()
 
-        if (song.remote != null && !song.downloaded) {
-            loading = true
-            fetchRemote(song.remote) { outcome ->
-                if (!closed) handler.post {
-                    if (closed || expectedVersion != requestVersion || active()?.id != song.id) return@post
-                    loading = false
-                    outcome.fold(
-                        onSuccess = { file -> openAudio(song, android.net.Uri.fromFile(file), expectedVersion) },
-                        onFailure = {
-                            prepared = false
-                            wantsToPlay = false
-                            failure = it.message?.take(160) ?: "Download failed"
-                            notifyChange()
-                        },
-                    )
-                }
+        if (song.downloaded) {
+            openAudio(song.uri, expectedVersion)
+        } else if (hasNetwork()) {
+            focus.releaseIfHeld()
+            val hasFallback = advancePlan?.hasLocalFallback { queue[it].downloaded } == true
+            val deadline = if (hasFallback) SystemClock.uptimeMillis() + REMOTE_ADVANCE_WAIT_MS else null
+            val request = download.begin(deadline)
+            if (deadline != null) {
+                val timer = Runnable { finishDownload(request, expectedVersion, result = null) }
+                downloadTimer = timer
+                handler.postAtTime(timer, deadline)
             }
-            return
+            fetchRemote(song.remote) { result ->
+                if (!closed) handler.post { finishDownload(request, expectedVersion, result) }
+            }
+        } else {
+            advancePlan?.downloadFailed()
+            failTrack("Track is unavailable offline")
         }
-        openAudio(song, song.uri, expectedVersion)
+        notifyChange()
     }
 
-    private fun openAudio(song: LocalSong, mediaUri: android.net.Uri, expectedVersion: Long) {
+    private fun cancelDownloadTimer() {
+        downloadTimer?.let(handler::removeCallbacks)
+        downloadTimer = null
+    }
+
+    private fun finishDownload(
+        request: PlaybackDownload.Request,
+        version: Long,
+        result: Result<File>?,
+    ) {
+        if (closed || version != requestVersion) return
+        when (download.resolve(request, SystemClock.uptimeMillis())) {
+            PlaybackDownload.Resolution.OBSOLETE -> return
+            PlaybackDownload.Resolution.TIMED_OUT -> {
+                cancelDownloadTimer()
+                advancePlan?.downloadFailed()
+                failTrack("Navidrome did not respond in time")
+            }
+            PlaybackDownload.Resolution.RESULT -> {
+                cancelDownloadTimer()
+                val file = result?.getOrNull()
+                if (file != null) {
+                    openAudio(Uri.fromFile(file), version)
+                } else {
+                    advancePlan?.downloadFailed()
+                    failTrack("Could not download track from Navidrome")
+                }
+            }
+        }
+    }
+
+    private fun openAudio(mediaUri: Uri, expectedVersion: Long) {
         try {
-            val mp = player ?: MediaPlayer().also { player = it }
-            mp.reset()
-            mp.setAudioAttributes(
-                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
-            )
+            // Use a new instance so delayed callbacks from a released track cannot target new listeners.
+            val mp = MediaPlayer().also { player = it }
+            mp.setAudioAttributes(audioAttributes)
             mp.setDataSource(context, mediaUri)
             mp.setOnPreparedListener { ready ->
-                if (closed || requestVersion != expectedVersion || active()?.id != song.id) return@setOnPreparedListener
+                if (!isCurrent(ready, expectedVersion)) return@setOnPreparedListener
                 prepared = true
-                if (wantsToPlay) runCatching { ready.start() }
-                    .onFailure { failure = it.message ?: "Could not start audio" }
+                startPreparedAudio()
                 notifyChange()
             }
-            mp.setOnCompletionListener {
-                if (!closed && requestVersion == expectedVersion && active()?.id == song.id) advance(completion = true)
+            mp.setOnCompletionListener { completed ->
+                if (isCurrent(completed, expectedVersion) && focus.wantsPlayback) {
+                    advance(completion = true)
+                }
             }
-            mp.setOnErrorListener { _, what, extra ->
-                if (closed || requestVersion != expectedVersion || active()?.id != song.id) return@setOnErrorListener true
-                prepared = false
-                wantsToPlay = false
-                failure = "Playback error $what / $extra"
-                notifyChange()
+            mp.setOnErrorListener { failed, _, _ ->
+                if (isCurrent(failed, expectedVersion)) failTrack("Could not decode music file")
                 true
             }
             mp.prepareAsync()
-        } catch (e: Exception) {
-            prepared = false
-            wantsToPlay = false
-            failure = e.message?.take(160) ?: "Cannot open music file"
-            notifyChange()
+        } catch (_: Exception) {
+            failTrack("Could not open music file")
         }
+    }
+
+    private fun isCurrent(mp: MediaPlayer, version: Long): Boolean =
+        !closed && player === mp && requestVersion == version
+
+    private fun failTrack(message: String) {
+        releasePlayer()
+        failure = message
+        val plan = advancePlan
+        if (focus.wantsPlayback && plan != null) {
+            // Queue the next candidate so many synchronous decode failures cannot recurse.
+            handler.post {
+                if (!closed && advancePlan === plan && focus.wantsPlayback) {
+                    continueAdvance(plan, completion = false)
+                }
+            }
+        } else {
+            focus.pause()
+        }
+        notifyChange()
     }
 
     private fun advance(completion: Boolean = false) {
         if (queue.isEmpty()) return
-        if (completion && repeat == "one") {
-            startAt(index.coerceAtLeast(0))
+        val plan = PlaybackAdvance(queue.size, index, repeat, shuffle, replayCurrent = completion)
+        advancePlan = plan
+        focus.play()
+        continueAdvance(plan, completion)
+    }
+
+    private fun continueAdvance(plan: PlaybackAdvance, completion: Boolean) {
+        val next = plan.next(hasNetwork()) { queue[it].downloaded }
+        if (next != null) {
+            startAt(next)
             return
         }
-        val next = if (shuffle && queue.size > 1) {
-            var chosen = Random.nextInt(queue.size - 1)
-            if (chosen >= index) chosen++
-            chosen
-        } else index + 1
-        when {
-            next in queue.indices -> startAt(next)
-            repeat == "all" -> startAt(0)
-            else -> {
-                runCatching { player?.seekTo(0) }
-                wantsToPlay = false
-                notifyChange()
-            }
+        advancePlan = null
+        pausePlayback()
+        if (completion && prepared) runCatching { player?.seekTo(0) }
+        if (failure == null && plan.skippedUnavailable) {
+            failure = "No more tracks are available offline"
         }
+        notifyChange()
     }
 
     fun playPlaylist(id: String, startIndex: Int): JSONObject = onPlayer {
         val items = library.playlist(id)
         if (items.isEmpty()) throw IllegalArgumentException("No tracks in this playlist")
         queue = items.toMutableList()
-        startAt(startIndex.coerceIn(queue.indices))
+        startSelection(startIndex.coerceIn(queue.indices))
         JSONObject().put("accepted", true)
     }
 
@@ -160,7 +290,7 @@ class PlaybackEngine(
         val track = library.find(id) ?: throw IllegalArgumentException("Track not found")
         if (queue.isEmpty()) queue.add(track)
         else if (queue.none { it.id == id }) queue.add(track)
-        startAt(queue.indexOfFirst { it.id == id })
+        startSelection(queue.indexOfFirst { it.id == id })
         JSONObject().put("accepted", true)
     }
 
@@ -177,25 +307,25 @@ class PlaybackEngine(
         try {
             when (action) {
                 "play", "toggle" -> {
-                    val currently = prepared && (player?.isPlaying == true)
-                    if (action == "toggle" && currently) {
-                        player?.pause(); wantsToPlay = false
+                    if (action == "toggle" && focus.wantsPlayback) {
+                        pausePlayback()
                     } else if (index < 0 && library.songs.isNotEmpty()) {
                         queue = library.songs.toMutableList()
-                        startAt(0)
+                        startSelection(0)
                     } else {
-                        wantsToPlay = true
-                        if (prepared) player?.start()
-                        else if (!loading && index in queue.indices) startAt(index)
+                        focus.play()
+                        if (prepared) {
+                            failure = null
+                            startPreparedAudio()
+                        } else if (!download.isPending && player == null && index in queue.indices) {
+                            startSelection(index)
+                        }
                     }
                 }
-                "pause" -> {
-                    wantsToPlay = false
-                    if (prepared && player?.isPlaying == true) player?.pause()
-                }
+                "pause" -> pausePlayback()
                 "next" -> advance()
                 "previous" -> if (queue.isNotEmpty()) {
-                    startAt((index - 1).coerceAtLeast(0))
+                    startSelection((index - 1).coerceAtLeast(0))
                 }
                 "seek" -> if (prepared) {
                     val duration = player?.duration ?: 0
@@ -206,7 +336,7 @@ class PlaybackEngine(
                     audio.setStreamVolume(AudioManager.STREAM_MUSIC, (max * (value ?: 50) / 100).coerceIn(0, max), 0)
                 }
                 "shuffle" -> shuffle = !shuffle
-                "repeat" -> repeat = when (repeat) { "off" -> "all"; "all" -> "one"; else -> "off" }
+                "repeat" -> repeat = repeat.next()
                 else -> throw IllegalArgumentException("Unknown control")
             }
         } catch (e: IllegalStateException) {
@@ -246,7 +376,7 @@ class PlaybackEngine(
             .put("playback", JSONObject()
                 .put("isPlaying", playing).put("positionMs", position.coerceAtLeast(0))
                 .put("durationMs", duration.coerceAtLeast(0))
-                .put("volume", volume).put("shuffle", shuffle).put("repeatMode", repeat)
+                .put("volume", volume).put("shuffle", shuffle).put("repeatMode", repeat.wireValue)
                 .put("current", current?.json() ?: JSONObject.NULL))
             .put("queueRevision", revision)
             .put("error", failure?.let { it } ?: JSONObject.NULL)
@@ -256,6 +386,15 @@ class PlaybackEngine(
         if (closed) return
         // Release on player Looper, not on BLE Binder thread or UI thread.
         closed = true
-        handler.post { runCatching { player?.release() }; player = null; thread.quitSafely() }
+        handler.post {
+            cancelDownloadTimer()
+            download.cancel()
+            focus.pause()
+            releasePlayer()
+            thread.quitSafely()
+        }
+    }
+    private companion object {
+        const val REMOTE_ADVANCE_WAIT_MS = 8_000L
     }
 }

@@ -26,9 +26,13 @@ class MusicService : Service() {
     private lateinit var secrets: NavidromeSecrets
     private lateinit var library: MusicLibrary
     private lateinit var engine: PlaybackEngine
-    private var gatt: TailTuneGattServer? = null
+    // The service owns the player. GATT registration recovery stays inside the transport.
+    @Volatile private var gatt: TailTuneGattServer? = null
     private val scanner = Executors.newSingleThreadExecutor()
     private val telemetry = Executors.newSingleThreadExecutor()
+    private val statePublisher = PlaybackStatePublisher(telemetry) {
+        gatt?.let { transport -> transport.broadcastState(engine.snapshot()) }
+    }
     private val downloader = Executors.newFixedThreadPool(2)
     private var initialized = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -38,9 +42,7 @@ class MusicService : Service() {
     private fun finishTransfer() { if (activeTransfers.decrementAndGet() <= 0) transferIdle() }
     private val batteryTick = object : Runnable {
         override fun run() {
-            if (initialized) telemetry.execute {
-                runCatching { gatt?.broadcastState(engine.snapshot()) }
-            }
+            if (initialized) statePublisher.changed()
             mainHandler.postDelayed(this, 30_000)
         }
     }
@@ -52,9 +54,7 @@ class MusicService : Service() {
         secrets = NavidromeSecrets(this)
         cache = NavidromeCache(this)
         library = MusicLibrary(this, cache)
-        engine = PlaybackEngine(this, library, changed = {
-            runCatching { gatt?.broadcastState(engine.snapshot()) }
-        }, fetchRemote = { song, done -> fetchRemote(song, done) })
+        engine = PlaybackEngine(this, library, changed = statePublisher::changed, fetchRemote = ::fetchRemote)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "TailTune player", NotificationManager.IMPORTANCE_LOW)
         )
