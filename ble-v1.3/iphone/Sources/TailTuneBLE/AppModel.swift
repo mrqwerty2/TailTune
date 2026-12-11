@@ -3,7 +3,8 @@ import Foundation
 
 @MainActor
 final class AppModel: ObservableObject {
-  @Published var snapshot: Snapshot?
+  @Published private(set) var snapshot: Snapshot?
+  @Published private var batteryReading: BatteryReading?
   @Published var queue: [Track] = []
   @Published var playlists: [Playlist] = []
   @Published var searchResults: [Track] = []
@@ -17,27 +18,18 @@ final class AppModel: ObservableObject {
   let ble = BLEManager()
   private var cancellables: Set<AnyCancellable> = []
   private var progressTimer: Timer?
-  private var deviceStatusTimer: Timer?
+  private var isForeground = false
+  private var foregroundRefresh: Task<Void, Never>?
   private var localPositionMs = 0
   private var lastPositionTick = Date()
 
-  // Cache only Navidrome metadata; audio files remain on the Samsung.
-  private struct CachedPlaylist: Codable {
-    let tracks: [Track]
-    let hasMore: Bool
-    let songCount: Int?
-    var fetchedAt: Date
-  }
-
-  private struct DiskPlaylistCache: Codable {
-    let playlists: [Playlist]
-    let entries: [String: CachedPlaylist]
-  }
-
+  // Cache only Navidrome metadata. Audio files remain on Samsung.
   private var playlistCache: [String: CachedPlaylist] = [:]
   private let playlistCacheFreshness: TimeInterval = 5 * 60
+  private var playlistCatalogRequestID = UUID()
+  private var hasAuthoritativePlaylistCatalog = false
   private var playlistRequestID = UUID()
-  private var pendingPlaylistPages = Set<String>()
+  private var pendingPlaylistPage: UUID?
   @Published var playlistIsRefreshing = false
 
   private var playlistCacheURL: URL? {
@@ -74,32 +66,50 @@ final class AppModel: ObservableObject {
 
   init() {
     restorePlaylistCache()
-    ble.onReady = { [weak self] in
-      guard let self else { return }
-      Task { @MainActor in
-        self.startDeviceStatusTimer()
-        await self.refreshAll()
-      }
-    }
+    ble.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+    ble.onReady = { [weak self] in self?.refreshForegroundSession() }
     ble.onEvent = { [weak self] event in
-      guard let self else { return }
-      Task { @MainActor in self.handle(event: event) }
+      self?.handle(event: event)
     }
 
     ble.$connectionState
-      .receive(on: DispatchQueue.main)
       .sink { [weak self] state in
         guard let self else { return }
         if !state.isReady {
-          self.stopProgressTimer()
-          self.stopDeviceStatusTimer()
+          self.stopForegroundRefresh()
           self.snapshot = nil
           self.queue = []
           // Keep cached playlist metadata visible while the Samsung is offline.
+          self.playlistCatalogRequestID = UUID()
+          self.invalidatePlaylistRequests()
           self.searchResults = []
         }
       }
       .store(in: &cancellables)
+  }
+
+  func setForeground(_ active: Bool) {
+    guard isForeground != active else { return }
+    isForeground = active
+    ble.setForeground(active)
+    if active { refreshForegroundSession() } else { stopForegroundRefresh() }
+  }
+
+  private func refreshForegroundSession() {
+    guard isForeground, ble.connectionState.isReady else { return }
+    foregroundRefresh?.cancel()
+    foregroundRefresh = Task { [weak self] in
+      guard let self, self.isForeground, !Task.isCancelled else { return }
+      await self.refreshAll(refreshSelected: true)
+    }
+  }
+
+  private func stopForegroundRefresh() {
+    foregroundRefresh?.cancel()
+    foregroundRefresh = nil
+    stopProgressTimer()
   }
 
   var displayedPositionMs: Int {
@@ -108,39 +118,56 @@ final class AppModel: ObservableObject {
     return playback.positionMs
   }
 
-  func refreshAll() async {
-    guard ble.connectionState.isReady else { return }
+  func batteryStatus(now: ContinuousClock.Instant = .now) -> BatteryReading.Status {
+    guard ble.hasRememberedDevice, let batteryReading else { return .unavailable }
+    let session = ble.readySession
+    return batteryReading.status(
+      connectedPeripheralID: session?.peripheralID, connectedSessionID: session?.id, now: now
+    )
+  }
+
+  private func applySnapshot(_ value: Snapshot, sessionID: UUID) {
+    guard let session = ble.readySession, session.id == sessionID else { return }
+    snapshot = value
+    batteryReading = BatteryReading.Values(value.device).map {
+      BatteryReading(values: $0, peripheralID: session.peripheralID, sessionID: session.id,
+                     receivedAt: .now)
+    }
+    syncLocalProgress()
+  }
+
+  func refreshAll(refreshSelected: Bool = false) async {
+    guard let sessionID = ble.readySession?.id else { return }
     isBusy = true
     defer { isBusy = false }
+    async let libraryRefresh: Void = refreshPlaylists(refreshSelected: refreshSelected)
     do {
       async let snapshotValue = ble.request(op: "snapshot")
       async let queueValue = ble.request(
         op: "queue", args: ["offset": .int(0), "limit": .int(100)])
-      async let playlistValue = ble.request(
-        op: "list_playlists", args: ["offset": .int(0), "limit": .int(100)])
-      let (snapshotJSON, queueJSON, playlistsJSON) = try await (
-        snapshotValue, queueValue, playlistValue
-      )
-      snapshot = try snapshotJSON.decode(Snapshot.self)
+      let latest = try await snapshotValue.decode(Snapshot.self)
+      guard ble.readySession?.id == sessionID, !Task.isCancelled else { return }
+      applySnapshot(latest, sessionID: sessionID)
+      let queueJSON = try await queueValue
+      guard ble.readySession?.id == sessionID, !Task.isCancelled else { return }
       queue = try queueJSON.decode(TrackPage.self).items
-      let firstPlaylists = try playlistsJSON.decode(PlaylistPage.self)
-      playlists = firstPlaylists.items
-      if firstPlaylists.hasMore { await fetchRemainingPlaylists(start: firstPlaylists.items.count) }
-      savePlaylistCache()
-      syncLocalProgress()
       errorMessage = snapshot?.error
     } catch {
-      errorMessage = error.localizedDescription
+      if !Task.isCancelled { errorMessage = error.localizedDescription }
     }
+    await libraryRefresh
   }
 
   func refreshSnapshot() async {
-    guard ble.connectionState.isReady else { return }
+    guard let sessionID = ble.readySession?.id else { return }
     do {
-      snapshot = try await ble.request(op: "snapshot").decode(Snapshot.self)
-      syncLocalProgress()
+      let latest = try await ble.request(op: "snapshot").decode(Snapshot.self)
+      guard !Task.isCancelled else { return }
+      applySnapshot(latest, sessionID: sessionID)
     } catch {
-      errorMessage = error.localizedDescription
+      if ble.readySession?.id == sessionID, !Task.isCancelled {
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
@@ -176,19 +203,56 @@ final class AppModel: ObservableObject {
     }
   }
 
-  func loadPlaylist(_ playlist: Playlist) async {
-    // Invalidate results from an older selection, including A -> B -> A races.
+  private func invalidatePlaylistRequests() {
     playlistRequestID = UUID()
+    pendingPlaylistPage = nil
+    playlistIsRefreshing = false
+  }
+
+  func closePlaylist(_ id: String) {
+    guard selectedPlaylist?.id == id else { return }
+    invalidatePlaylistRequests()
+    selectedPlaylist = nil
+    selectedPlaylistTracks = []
+    playlistHasMore = false
+  }
+
+  private func trackPage(id: String, offset: Int) async throws -> TrackPage {
+    try await ble.request(
+      op: "playlist_tracks",
+      args: ["id": .string(id), "offset": .int(offset), "limit": .int(200)]
+    ).decode(TrackPage.self)
+  }
+
+  private func isCurrentPlaylistRequest(_ requestID: UUID) -> Bool {
+    playlistRequestID == requestID && ble.connectionState.isReady && !Task.isCancelled
+  }
+
+  private func publishPlaylist(_ playlist: Playlist, entry: CachedPlaylist) {
+    playlistCache[playlist.id] = entry
+    selectedPlaylistTracks = entry.tracks
+    playlistHasMore = entry.hasMore
+    savePlaylistCache()
+  }
+
+  func loadPlaylist(_ playlist: Playlist, forceRefresh: Bool = false) async {
+    await loadPlaylist(playlist, forceRefresh: forceRefresh, loadNextPage: false)
+  }
+
+  private func loadPlaylist(
+    _ requested: Playlist, forceRefresh: Bool, loadNextPage: Bool
+  ) async {
+    guard let playlist = playlists.first(where: { $0.id == requested.id }) ??
+      (hasAuthoritativePlaylistCatalog ? nil : requested) else { return }
+    invalidatePlaylistRequests()
     let requestID = playlistRequestID
     selectedPlaylist = playlist
     let cached = playlistCache[playlist.id]
     selectedPlaylistTracks = cached?.tracks ?? []
     playlistHasMore = cached?.hasMore ?? false
-    playlistIsRefreshing = false
 
-    // Cached metadata remains useful even when the Samsung disconnects.
     guard ble.connectionState.isReady else { return }
-    if let cached,
+    if !forceRefresh, let cached, cached.total != nil,
        cached.songCount == playlist.songCount,
        Date().timeIntervalSince(cached.fetchedAt) < playlistCacheFreshness {
       return
@@ -199,67 +263,56 @@ final class AppModel: ObservableObject {
       if playlistRequestID == requestID { playlistIsRefreshing = false }
     }
     do {
-      let page: TrackPage = try await ble.request(
-        op: "playlist_tracks",
-        args: ["id": .string(playlist.id), "offset": .int(0), "limit": .int(200)]
-      ).decode(TrackPage.self)
-      guard selectedPlaylist?.id == playlist.id,
-            playlistRequestID == requestID,
-            !Task.isCancelled else { return }
-
-      // Keep already-loaded additional pages only if the refreshed first page
-      // has exactly the same ordered track IDs, duplicates included.
-      let previous = playlistCache[playlist.id]?.tracks ?? []
-      let samePrefix = previous.count > page.items.count &&
-        zip(previous.prefix(page.items.count), page.items)
-          .allSatisfy { $0.0.id == $0.1.id }
-      let tracks: [Track]
-      if page.hasMore && samePrefix {
-        tracks = page.items + Array(previous.dropFirst(page.items.count))
-      } else {
-        tracks = page.items
+      // Stage fresh pages for the loaded window. A failed second page must not replace
+      // the cache with a short prefix, and matching first-page IDs do not validate a tail.
+      let window = (cached?.tracks.count ?? 0) + (loadNextPage ? 1 : 0)
+      let pages = try await PlaylistPages<Track>.refresh(covering: window) {
+        offset in
+        guard self.isCurrentPlaylistRequest(requestID) else { throw CancellationError() }
+        let page = try await self.trackPage(id: playlist.id, offset: offset)
+        return (page.items, page.offset, page.total, page.hasMore)
       }
-      selectedPlaylistTracks = tracks
-      playlistHasMore = samePrefix
-        ? (playlistCache[playlist.id]?.hasMore ?? page.hasMore)
-        : page.hasMore
-      playlistCache[playlist.id] = CachedPlaylist(
-        tracks: tracks, hasMore: playlistHasMore,
-        songCount: playlist.songCount, fetchedAt: Date()
-      )
-      savePlaylistCache()
+      guard isCurrentPlaylistRequest(requestID) else { return }
+      publishPlaylist(playlist, entry: CachedPlaylist(
+        tracks: pages.items, hasMore: pages.hasMore, songCount: playlist.songCount,
+        fetchedAt: Date(), total: pages.total
+      ))
     } catch {
-      guard selectedPlaylist?.id == playlist.id,
-            playlistRequestID == requestID else { return }
-      // Preserve usable cached tracks when a background refresh fails.
+      guard isCurrentPlaylistRequest(requestID) else { return }
       errorMessage = error.localizedDescription
     }
   }
 
   func loadMorePlaylist() async {
-    guard let playlist = selectedPlaylist, playlistHasMore,
-          ble.connectionState.isReady,
-          !pendingPlaylistPages.contains(playlist.id) else { return }
-    let offset = selectedPlaylistTracks.count
-    pendingPlaylistPages.insert(playlist.id)
-    defer { pendingPlaylistPages.remove(playlist.id) }
+    guard let playlist = selectedPlaylist, let cached = playlistCache[playlist.id],
+          cached.hasMore, !playlistIsRefreshing, ble.connectionState.isReady,
+          pendingPlaylistPage == nil else { return }
+    if cached.total == nil || cached.songCount != playlist.songCount ||
+       Date().timeIntervalSince(cached.fetchedAt) >= playlistCacheFreshness {
+      await loadPlaylist(playlist, forceRefresh: true, loadNextPage: true)
+      return
+    }
+    let requestID = playlistRequestID
+    pendingPlaylistPage = requestID
+    defer {
+      if pendingPlaylistPage == requestID { pendingPlaylistPage = nil }
+    }
     do {
-      let page: TrackPage = try await ble.request(
-        op: "playlist_tracks",
-        args: ["id": .string(playlist.id), "offset": .int(offset), "limit": .int(200)]
-      ).decode(TrackPage.self)
-      guard selectedPlaylist?.id == playlist.id,
-            selectedPlaylistTracks.count == offset,
-            !Task.isCancelled else { return }
-      selectedPlaylistTracks.append(contentsOf: page.items)
-      playlistHasMore = page.hasMore
-      playlistCache[playlist.id] = CachedPlaylist(
-        tracks: selectedPlaylistTracks, hasMore: page.hasMore,
-        songCount: playlist.songCount, fetchedAt: Date()
-      )
-      savePlaylistCache()
+      let page = try await trackPage(id: playlist.id, offset: cached.tracks.count)
+      guard isCurrentPlaylistRequest(requestID) else { return }
+      if page.total != cached.total {
+        // The offset may now point past the end. Rebuild the loaded window from page zero.
+        await loadPlaylist(playlist, forceRefresh: true, loadNextPage: true)
+        return
+      }
+      var pages = PlaylistPages(items: cached.tracks, hasMore: cached.hasMore, total: cached.total)
+      try pages.append(page.items, offset: page.offset, total: page.total, hasMore: page.hasMore)
+      publishPlaylist(playlist, entry: CachedPlaylist(
+        tracks: pages.items, hasMore: pages.hasMore, songCount: cached.songCount,
+        fetchedAt: cached.fetchedAt, total: pages.total
+      ))
     } catch {
-      guard selectedPlaylist?.id == playlist.id else { return }
+      guard isCurrentPlaylistRequest(requestID) else { return }
       errorMessage = error.localizedDescription
     }
   }
@@ -324,20 +377,22 @@ final class AppModel: ObservableObject {
     do {
       switch event.event {
       case "state":
-        if let data = event.data {
-          snapshot = try data.decode(Snapshot.self)
-          syncLocalProgress()
+        if let data = event.data, let sessionID = ble.readySession?.id {
+          applySnapshot(try data.decode(Snapshot.self), sessionID: sessionID)
         }
       case "queue_changed":
-        Task { @MainActor in await refreshQueue() }
+        if isForeground { Task { @MainActor in await refreshQueue() } }
       case "library_changed":
-        // Keep cached songs visible, but refresh next time a playlist opens.
+        // Reject outstanding results as soon as the server reports a library change.
+        playlistCatalogRequestID = UUID()
+        invalidatePlaylistRequests()
         playlistCache = playlistCache.mapValues { entry in
           var stale = entry
           stale.fetchedAt = .distantPast
           return stale
         }
-        Task { @MainActor in await refreshPlaylists() }
+        savePlaylistCache()
+        if isForeground { Task { @MainActor in await refreshPlaylists() } }
       default:
         break
       }
@@ -346,51 +401,51 @@ final class AppModel: ObservableObject {
     }
   }
 
-  private func refreshPlaylists() async {
+  private func refreshPlaylists(refreshSelected: Bool = false) async {
+    guard ble.connectionState.isReady else { return }
+    let requestID = UUID()
+    playlistCatalogRequestID = requestID
     do {
-      let page: PlaylistPage = try await ble.request(
-        op: "list_playlists", args: ["offset": .int(0), "limit": .int(100)]
-      ).decode(PlaylistPage.self)
-      playlists = page.items
-      if page.hasMore { await fetchRemainingPlaylists(start: page.items.count) }
-      savePlaylistCache()
-    } catch { errorMessage = error.localizedDescription }
-  }
-
-  private func fetchRemainingPlaylists(start: Int) async {
-    var offset = start
-    while offset < 300 && ble.connectionState.isReady {
-      do {
-        let page: PlaylistPage = try await ble.request(
+      let pages = try await PlaylistPages<Playlist>.refresh(covering: .max) { offset in
+        guard self.playlistCatalogRequestID == requestID, self.ble.connectionState.isReady
+        else { throw CancellationError() }
+        let page = try await self.ble.request(
           op: "list_playlists", args: ["offset": .int(offset), "limit": .int(100)]
         ).decode(PlaylistPage.self)
-        guard !page.items.isEmpty else { break }
-        playlists.append(contentsOf: page.items)
-        offset += page.items.count
-        if !page.hasMore { break }
-      } catch { errorMessage = error.localizedDescription; break }
-    }
-  }
-
-  private func startDeviceStatusTimer() {
-    stopDeviceStatusTimer()
-    deviceStatusTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-      Task { @MainActor in
-        guard let self, self.ble.connectionState.isReady else { return }
-        await self.refreshSnapshot()
+        return (page.items, page.offset, page.total, page.hasMore)
       }
+      guard playlistCatalogRequestID == requestID, ble.connectionState.isReady,
+            !Task.isCancelled else { return }
+      let updated = try DiskPlaylistCache(playlists: playlists, entries: playlistCache)
+        .replacingCatalog(with: pages.items)
+      hasAuthoritativePlaylistCatalog = true
+      playlists = updated.playlists
+      playlistCache = updated.entries
+      savePlaylistCache()
+      if let selected = selectedPlaylist {
+        if let current = playlists.first(where: { $0.id == selected.id }) {
+          let changed = current.songCount != selected.songCount
+          let stale = playlistCache[current.id]?.fetchedAt == .distantPast
+          if refreshSelected || changed || stale { await loadPlaylist(current, forceRefresh: true) }
+        } else {
+          closePlaylist(selected.id)
+        }
+      }
+    } catch {
+      guard playlistCatalogRequestID == requestID, ble.connectionState.isReady,
+            !Task.isCancelled else { return }
+      errorMessage = error.localizedDescription
     }
-  }
-
-  private func stopDeviceStatusTimer() {
-    deviceStatusTimer?.invalidate()
-    deviceStatusTimer = nil
   }
 
   private func syncLocalProgress() {
     localPositionMs = snapshot?.playback.positionMs ?? 0
     lastPositionTick = Date()
-    if snapshot?.playback.isPlaying == true { startProgressTimer() } else { stopProgressTimer() }
+    if isForeground, snapshot?.playback.isPlaying == true {
+      startProgressTimer()
+    } else {
+      stopProgressTimer()
+    }
   }
 
   private func startProgressTimer() {

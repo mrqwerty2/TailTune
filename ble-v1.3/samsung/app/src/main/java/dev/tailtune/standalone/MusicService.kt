@@ -5,7 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import dev.tailtune.remote.ble.CallbackTailTuneBleApi
@@ -26,9 +33,27 @@ class MusicService : Service() {
     private lateinit var secrets: NavidromeSecrets
     private lateinit var library: MusicLibrary
     private lateinit var engine: PlaybackEngine
-    private var gatt: TailTuneGattServer? = null
+    private lateinit var networkMonitor: SamsungNetworkMonitor
+    // The service owns the player. GATT registration recovery stays inside the transport.
+    @Volatile private var gatt: TailTuneGattServer? = null
+    private val bleLifecycle = Executors.newSingleThreadExecutor()
+    private var observingBluetooth = false
+    private val bluetoothReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> reconcileBle(stop = true)
+                BluetoothAdapter.STATE_ON -> reconcileBle()
+            }
+        }
+    }
     private val scanner = Executors.newSingleThreadExecutor()
     private val telemetry = Executors.newSingleThreadExecutor()
+    private val statePublisher = PlaybackStatePublisher(telemetry) {
+        gatt?.let { transport ->
+            if (transport.hasSubscribers()) transport.broadcastState(engine.snapshot())
+        }
+    }
     private val downloader = Executors.newFixedThreadPool(2)
     private var initialized = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -38,9 +63,7 @@ class MusicService : Service() {
     private fun finishTransfer() { if (activeTransfers.decrementAndGet() <= 0) transferIdle() }
     private val batteryTick = object : Runnable {
         override fun run() {
-            if (initialized) telemetry.execute {
-                runCatching { gatt?.broadcastState(engine.snapshot()) }
-            }
+            if (initialized) statePublisher.changed()
             mainHandler.postDelayed(this, 30_000)
         }
     }
@@ -52,13 +75,18 @@ class MusicService : Service() {
         secrets = NavidromeSecrets(this)
         cache = NavidromeCache(this)
         library = MusicLibrary(this, cache)
-        engine = PlaybackEngine(this, library, changed = {
-            runCatching { gatt?.broadcastState(engine.snapshot()) }
-        }, fetchRemote = { song, done -> fetchRemote(song, done) })
+        networkMonitor = SamsungNetworkMonitor(
+            getSystemService(ConnectivityManager::class.java), mainHandler, statePublisher::changed,
+        )
+        engine = PlaybackEngine(
+            this, library, changed = statePublisher::changed, fetchRemote = ::fetchRemote,
+            networkStatus = { networkMonitor.status },
+        )
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "TailTune player", NotificationManager.IMPORTANCE_LOW)
         )
         startForeground(73, notification())
+        networkMonitor.start()
         mainHandler.postDelayed(batteryTick, 30_000)
     }
 
@@ -75,6 +103,7 @@ class MusicService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
         if (!initialized) initBle()
+        else if (intent?.action == ACTION_START) reconcileBle()
         when (intent?.action) {
             ACTION_SYNC -> syncNavidrome()
             ACTION_DOWNLOAD -> downloadBatch(intent.getIntExtra(EXTRA_COUNT, 25).coerceIn(1, 100), null)
@@ -106,11 +135,40 @@ class MusicService : Service() {
             playTrackBlock = { id -> engine.playTrack(id) },
             queueAddBlock = { id -> engine.addToQueue(id) },
         )
-        gatt = TailTuneGattServer(applicationContext, api).also { ble ->
-            when (val result = ble.start()) {
-                TailTuneGattServer.StartResult.Started -> updateStatus("BLE server started. Check advertising in Logcat.")
-                is TailTuneGattServer.StartResult.Unavailable -> updateStatus("BLE unavailable: ${result.reason}")
+        gatt = TailTuneGattServer(applicationContext, api)
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        observingBluetooth = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(bluetoothReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(bluetoothReceiver, filter)
             }
+        }.isSuccess
+        reconcileBle()
+    }
+
+    // Preserve OFF/ON ordering across a rapid toggle. Verify adapter state before opening GATT.
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun reconcileBle(stop: Boolean = false) {
+        val transport = gatt ?: return
+        bleLifecycle.execute {
+            if (gatt !== transport) return@execute
+            val enabled = !stop && runCatching {
+                getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+            }.getOrDefault(false)
+            val message = if (enabled) {
+                val result = runCatching { transport.start() }.getOrElse {
+                    TailTuneGattServer.StartResult.Unavailable("Could not start GATT server")
+                }
+                when (result) {
+                    TailTuneGattServer.StartResult.Started -> "BLE server started. Check advertising in Logcat."
+                    is TailTuneGattServer.StartResult.Unavailable -> "BLE unavailable: ${result.reason}"
+                }
+            } else {
+                transport.stop()
+                "BLE unavailable. Check Bluetooth and its permissions."
+            }
+            mainHandler.post { if (gatt === transport) updateStatus(message) }
         }
     }
 
@@ -272,7 +330,13 @@ class MusicService : Service() {
     }
 
     override fun onDestroy() {
-        gatt?.close(); gatt = null
+        networkMonitor.close()
+        if (observingBluetooth) unregisterReceiver(bluetoothReceiver)
+        val transport = gatt
+        gatt = null
+        transport?.close()
+        // Let an in-progress registration return so its cancelled generation can close it.
+        bleLifecycle.shutdown()
         mainHandler.removeCallbacks(batteryTick)
         scanner.shutdownNow()
         telemetry.shutdownNow()

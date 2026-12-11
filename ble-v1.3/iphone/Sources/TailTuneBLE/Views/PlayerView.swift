@@ -95,9 +95,7 @@ struct PlayerView: View {
               device.navidromeOnline == false ? "Offline library" : "Library online",
               systemImage: device.navidromeOnline == false ? "icloud.slash" : "icloud")
             Spacer()
-            Label(
-              device.batteryPercent.map { "Samsung \($0)%" } ?? "Samsung battery unavailable",
-              systemImage: device.charging == true ? "battery.100percent.bolt" : "battery.100percent")
+            SamsungBatteryView(showsChargingStatus: false)
           }
           .font(.caption)
           .foregroundStyle(.secondary)

@@ -1,0 +1,92 @@
+# TailTune v1.5 progress
+
+## Issue 1 · Timed-out BLE writes · DONE
+
+The iPhone write queue drops a request's unsent frames on timeout. It also checks the deadline before handing a frame to CoreBluetooth, including when an acknowledgment arrives before the timeout callback. An in-flight frame retains its acknowledgment slot. A command already delivered to Samsung can still execute.
+
+- Swift host suite passed 19 tests, including three targeted regressions against the production queue. The earlier sandboxed run reported a socket error, and the previous baseline session result was unavailable. The regression suite completed with local socket access.
+- Changed BLE sources passed Swift type-checking against the arm64 iOS 17 target. SwiftPM's cross-build reported that it could not locate the iPhoneOS platform. Physical BLE behavior remains unverified.
+- Independent diff review found no blocking defects in the timeout fix. A missing GATT acknowledgment can still stall writes until reconnection. A write error leaves a brief window for a new request while CoreBluetooth disconnects.
+- Android baseline compiled before this work and reported `NO-SOURCE` for unit tests. No Android code changed for issue 1.
+
+## Issue 2 · BLE protocol readiness · DONE
+
+The iPhone now waits for GATT discovery, the TX subscription, and a valid response to the existing v1 `snapshot` request. Playback and library requests are gated until Ready. Discovery and initialization share a 20-second deadline. Disconnect or setup failure clears transport state, and phase, object identity and attempt checks reject stale work. The connection screen allows cancellation during setup.
+
+- Swift host suite passed 24 tests, including five initialization regressions and the three Issue 1 queue tests. The full iPhone source type-checked against the iOS SDK. Host tests exercise the setup state machine rather than CoreBluetooth itself.
+- Independent review found two issues, corrected by sharing the setup deadline with the RPC queue and exposing cancellation during setup. On-device discovery, indication subscription, and callback ordering remain unverified.
+
+## Issue 03 · Android GATT session isolation · DONE
+
+Requests, partial assemblies, queued events, and indications belong to the session that received or produced them. Disconnect invalidates pending work. An indication awaiting acknowledgment retains its slot across reconnect so a late callback cannot complete a newer send. An eight-second callback timeout closes and reopens only the BLE transport, leaving the playback service running.
+
+- Android debug APK assembled and all five GATT session regressions passed. Independent review led to explicit client cancellation before GATT shutdown and moving the registration wait outside the transport lock.
+- Physical Samsung testing remains pending for rapid same-address reconnection, callback delivery and timeout recovery, and offline playback continuity during BLE recovery. Android's address-only link callbacks depend on platform delivery order. A playback command already dispatched to the engine can finish after disconnect.
+
+## Issue 04 · Playlist cache refresh · DONE
+
+Track refreshes verify the previously loaded window before replacing it. A terminal page removes outdated tracks, including when the playlist is empty. A failed or interrupted refresh keeps the saved window. Complete catalog refreshes preserve server order and prune deleted playlist entries. Request generations reject superseded results, and the v1.4 cache file remains readable.
+
+- All 34 Swift tests passed, including ten playlist-cache regressions. The full iPhone source type-checked against the iOS SDK. Independent review led to rebuilding stale or unknown-total prefixes before appending more tracks.
+- Physical BLE and SwiftUI behavior remain unverified. Protocol v1 has no playlist revision, so a same-count edit between pages can escape detection if the library change event is lost.
+
+## Issue 05 · Automatic BLE reconnection · DONE
+
+iOS remembers the CoreBluetooth UUID after protocol readiness. Unexpected loss schedules up to six foreground retries with delays of 1, 2, 4, 8, 16, and 20 seconds. A foreground connect attempt has a ten-second deadline. Bluetooth recovery or returning to the foreground opens a fresh retry window. Disconnect cancels pending work and forgets the UUID. A bounded foreground scan can look for the saved UUID when retrieval fails. Changed device IDs require manual selection.
+
+- Background recovery uses one system-managed attempt for the saved peripheral without retry timers, scans, or periodic polling. Cached playlists remain available offline. Review addressed restoration cleanup, an already-active restored subscription, and foreground-only catalog refresh.
+- All 40 Swift tests passed, including six deterministic reconnect-policy tests. Full iPhone source type-checked against the iOS SDK. Samsung/iPhone radio cycling, callback ordering, background restoration, and reconnect timing require physical verification.
+
+## Issue 06 · Remember the Samsung · DONE
+
+TailTune stores the CoreBluetooth UUID after protocol readiness using the existing local preferences key. Launch, CoreBluetooth restoration, and foreground fallback scanning match that exact UUID. Invalid values behave like a missing device. To replace an outdated identity, forget the saved Samsung or manually select another device and let setup complete.
+
+- All 45 Swift tests passed, including five new tests for legacy storage, reopen, exact-match fallback, invalid values, and changing or forgetting a device. The full iPhone source type-checked against the iOS SDK.
+- Independent review clarified when cancelling also forgets the saved device. Physical-device app relaunch, restoration, and stale-identifier recovery remain unverified.
+
+## Issue #07 · Automatic Boot Recovery · P0 · BACKLOG
+
+Wait for the current task to finish and for Issue #07 to be selected before implementation.
+
+- Start TailTune’s supported BLE service after Samsung reboots, including after battery depletion, through `BOOT_COMPLETED` and the appropriate manifest permissions. Add a persistent **Start on Boot** setting enabled by default.
+- Investigate Direct Boot and document what can run before first unlock. Respect foreground-service start and service-type restrictions for the Galaxy M30s Android version and the app’s target SDK. Resume advertising when Bluetooth becomes available so the iPhone can reconnect without opening TailTune on Samsung. Keep a single service instance and GATT server.
+- Periodically save the playback queue, last track, and position so they can survive unexpected power loss. Restore available state from the existing offline library where supported, with playback paused by default. Recovery must work without Wi-Fi, mobile data, or Navidrome.
+- Add targeted regression tests for startup policy, the setting, delayed Bluetooth availability, duplicate startup, and offline playback-state restoration. Record physical checks for reboot after battery depletion, first unlock, iPhone reconnection without opening the Samsung app, and paused playback restoration with networking disabled.
+- Preserve app data, downloaded songs, signing keys, ADB authorizations, and scrcpy access. Use supported Android APIs, keep device security and screen-lock settings intact, and obtain approval before rebooting the physical Samsung.
+
+## Issue 08 · Offline playback continuity · DONE
+
+MusicService owns one playback engine, and GATT recovery stays within the BLE transport. Playback publishes status through a separate worker. Network state only affects fetching an uncached track. A failed transition moves on to eligible downloaded tracks without removing queue entries or changing shuffle and repeat settings. If a remote track has a downloaded fallback, the player waits up to eight seconds before continuing. Late results cannot replace the active track. Missing or unreadable files surface an error without being deleted. Temporary audio focus loss pauses playback, and a user pause or permanent loss prevents automatic resumption.
+
+- Android debug APK built with the existing package ID. All 16 Android host tests passed, including 11 new tests for offline selection, failed and late downloads, focus, and publishing through BLE disconnect and recovery. Independent review identified the remote wait and transient focus issues, both addressed.
+- Physical verification remains pending. Play a downloaded track with a mixed queue, then disconnect the iPhone, interrupt network access, and reconnect after GATT recovery. Check position, queue order, shuffle and repeat, and test transient focus loss followed by a user Pause. Use disposable test media to check decoder errors.
+
+## Issue 09 · Samsung battery status · DONE
+
+Samsung uses Android battery level and charging status, and keeps the legacy BLE fields alongside an optional detailed charging state. The iPhone shows low battery below 15 percent, labels readings from a prior connection or at least 90 seconds old as historical, and shows an unavailable state for missing data. The iPhone uses existing status pushes and manual refresh in place of its repeating BLE poll. Samsung skips battery reads for periodic updates when no client is subscribed.
+
+- All 20 Android and 51 Swift host tests passed, including four new Android and six new Swift battery tests. Android assembled a debug APK and the full iPhone source type-checked against the iOS SDK. Independent review clarified how stale charging state is presented.
+- Physical checks remain for charger plug and unplug, crossing the low-battery threshold, and losing and restoring the BLE link. The additive wire fields are documented in [the BLE protocol notes](../../ble-v1.3/PROTOCOL.md).
+
+## Issue 10 · Samsung network availability · DONE
+
+Samsung observes Android’s app-default network and visible local Wi-Fi or Ethernet. The iPhone shows no network, local access with internet unverified, or validated internet, with Wi-Fi and metering details when available. Connectivity changes use existing BLE state events, and older protocol v1 peers can omit these fields. TailTune relies on Android’s validation and makes no external probe requests.
+
+- All 26 Android and 55 Swift host tests passed, including six Android and four Swift network regressions. The Android debug APK built, and the full iPhone source type-checked against the iOS SDK. Independent review added protection for blocked network access when capabilities stay the same.
+- Physical checks remain for Wi-Fi without internet, captive portals, metered Wi-Fi and changes between routes while BLE stays connected. See [BLE protocol notes](../../ble-v1.3/PROTOCOL.md).
+
+## Issue 11 · Connection diagnostics · DONE
+
+The iPhone Bluetooth screen links to diagnostics for the current app session. It shows BLE state, remembered Samsung availability, successful connection and request times, retries, pending requests, last verified protocol, battery and network status, and both app versions. Error history holds eight entries and groups consecutive repeats. Copy Diagnostics uses fixed categories, relative times and numeric app versions. The local-only clipboard item expires after ten minutes.
+
+- All 60 Swift and 26 Android host tests passed, including five new tests for diagnostic updates, history limits and sanitized export. Android built the debug APK, and the full iPhone source type-checked against the iOS SDK. Independent review led to reporting an incompatible protocol response immediately instead of letting it become a timeout.
+- Physical checks remain for live connection counters, app versions over BLE, and copying and pasting the report on iPhone.
+
+## Issue 12 · Release preparation · BLOCKED
+
+Version metadata, local integration verification, and draft PR materials are complete. Automatic Boot Recovery (Issue #07) remains a P0 backlog item, and the physical-device acceptance checklist is open. The BLE service can recover a radio toggle while it is running. This recovery does not start TailTune after reboot.
+
+- Independent integration review led to cancellation and a 24-request limit on iPhone, recovery from a missing write acknowledgment, a bounded per-connection duplicate-ID window on Android, and serialized GATT registration and teardown. The review also confirmed the boot recovery gap.
+- All 27 Android unit tests and 62 Swift host tests passed. Android produced a verified debug APK with package `dev.tailtune.standalone`, version 1.5.0 and version code 6. Swift tests ran in external scratch directories. `xtool dev build` produced the full unsigned arm64 iPhone app with bundle ID `dev.mahimn.tailtuneble`, version 1.5.0 and build 6.
+- The v1.4 cache compatibility test passed. Navidrome client, cache, library and credential source files match the v1.4 base. Offline queue and audio-focus host tests passed. End-to-end verification of all three remains part of device acceptance.
+- The previous macOS Swift workflow failed on a one-nanosecond assertion that could round to the same Darwin clock tick. The revised test checks one millisecond before the deadline and at the exact deadline. See the [acceptance checklist](TEST_MATRIX.md) and [draft release notes](../releases/v1.5.0.md).

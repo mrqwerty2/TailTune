@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0 — The Connectivity Update (draft)
+
+- Wait for a valid BLE snapshot before marking the connection Ready. Retry the saved Samsung with bounded backoff and let users forget or replace it.
+- Cancel queued iPhone requests and reset stalled writes. Isolate Android GATT work by connection and recover advertising when Bluetooth returns while TailTune’s service is running.
+- Refresh cached playlist pages without retaining stale tracks or removing duplicate songs. Preserve the v1.4 cache format and existing Navidrome sync.
+- Keep offline playback independent of the BLE link. Continue through available downloads when later tracks cannot be fetched, and respect Android audio focus.
+- Show Samsung battery, network availability, and app versions through optional BLE v1 fields. Add connection diagnostics with a sanitized copy option.
+
+Automatic boot recovery and physical-device acceptance remain open. See the [draft release notes](docs/releases/v1.5.0.md).
+
 ## 0.6.0 — split-service + native iOS controller
 
 ### Architecture
