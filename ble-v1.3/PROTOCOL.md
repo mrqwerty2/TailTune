@@ -11,3 +11,15 @@ The `snapshot` response and pushed `state` event carry these optional fields in 
 | `batteryStatus` | Added in v1.5. `charging`, `full`, `not_charging`, or null |
 
 A v1.5 iPhone uses `charging` when the detailed status is absent or unrecognized. The wire version remains 1. Samsung sends status with playback changes and the existing 30-second snapshot updates while a client is subscribed. The iPhone treats a previous session’s reading or a reading received at least 90 seconds ago as stale. A current reading below 15 percent is shown as low battery.
+
+## Samsung network status
+
+The same `device` object can carry the following optional v1.5 fields.
+
+| Field | Value |
+| --- | --- |
+| `networkAvailability` | `none` when Android reports no default or visible local network, `local` for a network without validated internet, or `validated` for an app-default network that Android has validated |
+| `networkWifi` | True if Android reports Wi-Fi, false for another known transport, or null when unavailable |
+| `networkMetered` | True for a metered route, false for an unmetered route, or null when unavailable |
+
+An absent or unrecognized availability value means the information is unavailable. The app-default network takes precedence. When the default is absent or blocked, an accessible Wi-Fi or Ethernet fallback can be reported as local. Samsung queues updates on changes reported by Android. This is separate from `navidromeOnline`, and the BLE wire version remains 1.

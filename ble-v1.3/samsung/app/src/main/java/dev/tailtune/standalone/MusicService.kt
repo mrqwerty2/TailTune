@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.os.IBinder
 import android.util.Log
 import dev.tailtune.remote.ble.CallbackTailTuneBleApi
@@ -26,6 +27,7 @@ class MusicService : Service() {
     private lateinit var secrets: NavidromeSecrets
     private lateinit var library: MusicLibrary
     private lateinit var engine: PlaybackEngine
+    private lateinit var networkMonitor: SamsungNetworkMonitor
     // The service owns the player. GATT registration recovery stays inside the transport.
     @Volatile private var gatt: TailTuneGattServer? = null
     private val scanner = Executors.newSingleThreadExecutor()
@@ -56,11 +58,18 @@ class MusicService : Service() {
         secrets = NavidromeSecrets(this)
         cache = NavidromeCache(this)
         library = MusicLibrary(this, cache)
-        engine = PlaybackEngine(this, library, changed = statePublisher::changed, fetchRemote = ::fetchRemote)
+        networkMonitor = SamsungNetworkMonitor(
+            getSystemService(ConnectivityManager::class.java), mainHandler, statePublisher::changed,
+        )
+        engine = PlaybackEngine(
+            this, library, changed = statePublisher::changed, fetchRemote = ::fetchRemote,
+            networkStatus = { networkMonitor.status },
+        )
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "TailTune player", NotificationManager.IMPORTANCE_LOW)
         )
         startForeground(73, notification())
+        networkMonitor.start()
         mainHandler.postDelayed(batteryTick, 30_000)
     }
 
@@ -274,6 +283,7 @@ class MusicService : Service() {
     }
 
     override fun onDestroy() {
+        networkMonitor.close()
         gatt?.close(); gatt = null
         mainHandler.removeCallbacks(batteryTick)
         scanner.shutdownNow()

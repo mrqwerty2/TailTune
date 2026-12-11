@@ -24,6 +24,7 @@ struct ConnectionView: View {
 
       Section("Samsung status") {
         SamsungBatteryView()
+        networkStatus(model.snapshot?.device)
         if model.ble.connectionState.isReady {
           Button("Refresh device status") {
             refreshingStatus = true
@@ -83,4 +84,31 @@ struct ConnectionView: View {
     }
     .navigationTitle("Bluetooth")
   }
+  @ViewBuilder
+  private func networkStatus(_ device: DeviceInfo?) -> some View {
+    switch device?.networkAvailability {
+    case .some(.validated):
+      networkDetails("Validated internet", device: device)
+    case .some(.local):
+      networkDetails("Local network, internet unverified", device: device)
+    case .some(.noNetwork):
+      Label("No network connection", systemImage: "wifi.slash")
+    case nil:
+      Label("Network status unavailable", systemImage: "network")
+        .foregroundStyle(.secondary)
+    }
+  }
+
+  private func networkDetails(_ title: LocalizedStringKey, device: DeviceInfo?) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Label(title, systemImage: device?.networkWifi == true ? "wifi" : "network")
+      if let wifi = device?.networkWifi {
+        Text(wifi ? "Wi-Fi" : "Other connection").font(.caption).foregroundStyle(.secondary)
+      }
+      if let metered = device?.networkMetered {
+        Text(metered ? "Metered" : "Unmetered").font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+
 }

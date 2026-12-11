@@ -17,11 +17,12 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 /** All MediaPlayer interactions are serialized on a dedicated Looper; never block a BLE binder callback. */
-class PlaybackEngine(
+internal class PlaybackEngine(
     private val context: Context,
     private val library: MusicLibrary,
     private val changed: () -> Unit,
     private val fetchRemote: (RemoteSong, (Result<File>) -> Unit) -> Unit,
+    private val networkStatus: () -> SamsungNetworkStatus?,
 ) : AutoCloseable {
     private val thread = HandlerThread("TailTune-Player").apply { start() }
     private val handler = Handler(thread.looper)
@@ -356,9 +357,12 @@ class PlaybackEngine(
             else current?.durationMs?.toInt() ?: 0
         val volMax = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / volMax
+        val device = JSONObject().put("name", android.os.Build.MODEL)
+            .put("navidromeOnline", navidromeOnline)
+        battery.read().addTo(device)
+        networkStatus()?.addTo(device)
         JSONObject()
-            .put("device", battery.read().addTo(JSONObject().put("name", android.os.Build.MODEL)
-                .put("navidromeOnline", navidromeOnline)))
+            .put("device", device)
             .put("playback", JSONObject()
                 .put("isPlaying", playing).put("positionMs", position.coerceAtLeast(0))
                 .put("durationMs", duration.coerceAtLeast(0))

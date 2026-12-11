@@ -67,3 +67,10 @@ Samsung uses Android battery level and charging status, and keeps the legacy BLE
 
 - All 20 Android and 51 Swift host tests passed, including four new Android and six new Swift battery tests. Android assembled a debug APK and the full iPhone source type-checked against the iOS SDK. Independent review clarified how stale charging state is presented.
 - Physical checks remain for charger plug and unplug, crossing the low-battery threshold, and losing and restoring the BLE link. The additive wire fields are documented in [the BLE protocol notes](../../ble-v1.3/PROTOCOL.md).
+
+## Issue 10 · Samsung network availability · DONE
+
+Samsung observes Android’s app-default network and visible local Wi-Fi or Ethernet. The iPhone shows no network, local access with internet unverified, or validated internet, with Wi-Fi and metering details when available. Connectivity changes use existing BLE state events, and older protocol v1 peers can omit these fields. TailTune relies on Android’s validation and makes no external probe requests.
+
+- All 26 Android and 55 Swift host tests passed, including six Android and four Swift network regressions. The Android debug APK built, and the full iPhone source type-checked against the iOS SDK. Independent review added protection for blocked network access when capabilities stay the same.
+- Physical checks remain for Wi-Fi without internet, captive portals, metered Wi-Fi and changes between routes while BLE stays connected. See [BLE protocol notes](../../ble-v1.3/PROTOCOL.md).
