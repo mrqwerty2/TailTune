@@ -29,6 +29,20 @@ final class BLEManager: NSObject, ObservableObject {
       }
     }
 
+    var diagnosticState: ConnectionDiagnostics.LinkState {
+      switch self {
+      case .unavailable: return .unavailable
+      case .idle: return .idle
+      case .scanning: return .scanning
+      case .connecting: return .connecting
+      case .discovering: return .discovering
+      case .initializing: return .initializing
+      case .disconnecting: return .disconnecting
+      case .ready: return .ready
+      case .reconnecting: return .reconnecting
+      }
+    }
+
     var isReady: Bool {
       if case .ready = self { return true }
       return false
@@ -63,7 +77,9 @@ final class BLEManager: NSObject, ObservableObject {
 
   @Published private(set) var connectionState: ConnectionState = .idle
   @Published private(set) var candidates: [Candidate] = []
-  @Published private(set) var lastTransportError: String?
+  @Published private(set) var latestFailure: ConnectionDiagnostics.Failure?
+  private var diagnostics = ConnectionDiagnostics()
+  private var checkedRememberedAvailability = false
 
   var onReady: (() -> Void)?
   var onEvent: ((TailTuneRPCEvent) -> Void)?
@@ -149,7 +165,12 @@ final class BLEManager: NSObject, ObservableObject {
     let work = DispatchWorkItem { [weak self] in
       guard let self, self.scanID == id else { return }
       self.stopScan()
-      if target != nil { self.scheduleReconnect() } else { self.connectionState = .idle }
+      if target != nil {
+        self.recordFailure(.rememberedDeviceNotFound)
+        self.scheduleReconnect()
+      } else {
+        self.connectionState = .idle
+      }
     }
     scanWork = work
     DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
@@ -184,13 +205,40 @@ final class BLEManager: NSObject, ObservableObject {
   var hasRememberedDevice: Bool { reconnect.peripheralID != nil }
   var canForgetRememberedDevice: Bool { peripheral == nil && hasRememberedDevice }
 
+  private var rememberedAvailability: ConnectionDiagnostics.RememberedDevice {
+    guard let saved = reconnect.peripheralID else { return .notSaved }
+    guard reconnect.bluetoothAvailable else { return .radioUnavailable }
+    if readySession?.peripheralID == saved { return .ready }
+    if peripheral?.identifier == saved || scanTarget == saved || reconnect.pending != nil {
+      return .checking
+    }
+    return checkedRememberedAvailability ? .unavailable : .notChecked
+  }
+
+  func diagnosticReport(
+    battery: BatteryReading.Status, device: DeviceInfo?, iphoneVersion: String?,
+    now: ContinuousClock.Instant = .now
+  ) -> ConnectionDiagnosticReport {
+    ConnectionDiagnosticReport(
+      diagnostics: diagnostics, link: connectionState.diagnosticState,
+      remembered: rememberedAvailability, pending: pending.count,
+      battery: battery, device: device, iphoneVersion: iphoneVersion, now: now
+    )
+  }
+
+  private func recordFailure(_ failure: ConnectionDiagnostics.Failure) {
+    diagnostics.record(failure)
+    if latestFailure != failure { latestFailure = failure }
+  }
+
   func disconnect() {
     intentionalDisconnect = true
     cancelRetry()
     stopScan()
     reconnect.forget()
     rememberedPeripheral.forget()
-    lastTransportError = nil
+    latestFailure = nil
+    checkedRememberedAvailability = false
     guard let peripheral else {
       let state: ConnectionState
       if case .unavailable = connectionState { state = connectionState } else { state = .idle }
@@ -198,7 +246,7 @@ final class BLEManager: NSObject, ObservableObject {
       return
     }
     if central.state == .poweredOn {
-      closeConnection(peripheral, error: BLEError.disconnected)
+      closeConnection(peripheral)
     } else {
       // A restored attempt may be visible before CoreBluetooth allows cancellation.
       unwantedRestoredPeripherals.append(peripheral)
@@ -254,6 +302,7 @@ final class BLEManager: NSObject, ObservableObject {
   private func expireRequest(id: UInt32) {
     guard let item = pending.removeValue(forKey: id) else { return }
     writeQueue.removeUnsentFrames(for: id)
+    recordFailure(.requestTimeout)
     item.continuation.resume(throwing: BLEError.timeout)
   }
 
@@ -268,17 +317,28 @@ final class BLEManager: NSObject, ObservableObject {
       let probe = try JSONDecoder().decode(TailTuneRPCProbe.self, from: completed.data)
       if let id = probe.id {
         let response = try JSONDecoder().decode(TailTuneRPCResponse.self, from: completed.data)
-        guard response.v == 1, id == completed.messageID,
-          let request = pending[id] else { return }
+        guard id == completed.messageID, let request = pending[id] else { return }
         guard DispatchTime.now() < request.deadline else {
           expireRequest(id: id)
           return
         }
         pending.removeValue(forKey: id)
         writeQueue.removeUnsentFrames(for: id)
+        guard response.v == TailTuneRPCRequest.supportedVersion else {
+          let failure = ConnectionDiagnostics.Failure.unsupportedProtocol
+          if let peripheral, !connectionState.isReady {
+            closeConnection(peripheral, failure: failure)
+          } else {
+            recordFailure(failure)
+          }
+          request.continuation.resume(throwing: BLEError.transport(failure.rawValue))
+          return
+        }
         if response.ok {
+          if connectionState.isReady { diagnostics.requestSucceeded() }
           request.continuation.resume(returning: response.data ?? .null)
         } else {
+          recordFailure(.requestRejected)
           request.continuation.resume(
             throwing: response.error
               ?? TailTuneRPCErrorPayload(
@@ -287,11 +347,11 @@ final class BLEManager: NSObject, ObservableObject {
       } else if probe.event != nil {
         let event = try JSONDecoder().decode(TailTuneRPCEvent.self, from: completed.data)
         guard initialization?.allowsRequests == true,
-          event.v == 1, completed.messageID & 0x8000_0000 != 0 else { return }
+          event.v == TailTuneRPCRequest.supportedVersion, completed.messageID & 0x8000_0000 != 0 else { return }
         onEvent?(event)
       }
     } catch {
-      lastTransportError = error.localizedDescription
+      recordFailure(.invalidMessage)
     }
   }
 
@@ -323,7 +383,7 @@ final class BLEManager: NSObject, ObservableObject {
       if current.state == .connected, self.central.state == .poweredOn {
         self.beginInitialization(current)
       } else {
-        self.closeConnection(current, error: BLEError.transport("Samsung did not connect in time."))
+        self.closeConnection(current, failure: .connectionTimeout)
       }
     }
     connectWork = work
@@ -347,8 +407,7 @@ final class BLEManager: NSObject, ObservableObject {
       guard let self, let current = self.peripheral,
         self.initialization?.hasTimedOut(attempt: attempt.id, now: .now()) == true
       else { return }
-      self.closeConnection(
-        current, error: BLEError.transport("TailTune connection setup timed out."))
+      self.closeConnection(current, failure: .initializationTimeout)
     }
   }
 
@@ -366,25 +425,28 @@ final class BLEManager: NSObject, ObservableObject {
       else { return }
       reconnect.remember(peripheral.identifier)
       rememberedPeripheral.save(peripheral.identifier)
-      lastTransportError = nil
+      diagnostics.becameReady(version: TailTuneRPCRequest.supportedVersion)
+      latestFailure = nil
+      checkedRememberedAvailability = false
       connectionState = .ready(peripheral.name ?? "Samsung")
       onReady?()
     } catch {
       guard let peripheral,
         initialization?.isWaiting(for: .snapshot, attempt: attempt, now: .now()) == true
       else { return }
-      closeConnection(
-        peripheral, error: BLEError.transport("TailTune could not initialize the Samsung protocol."))
+      closeConnection(peripheral, failure: .initialization)
     }
   }
 
-  private func closeConnection(_ peripheral: CBPeripheral, error: BLEError) {
+  private func closeConnection(
+    _ peripheral: CBPeripheral, failure: ConnectionDiagnostics.Failure? = nil
+  ) {
     guard connectionState != .disconnecting else { return }
     cancelConnectTimeout()
     initialization?.stop()
-    if !intentionalDisconnect { lastTransportError = error.localizedDescription }
+    if let failure, !intentionalDisconnect { recordFailure(failure) }
     connectionState = .disconnecting
-    clearTransport(error: error)
+    clearTransport(error: failure.map { BLEError.transport($0.rawValue) } ?? .disconnected)
     central.cancelPeripheralConnection(peripheral)
   }
 
@@ -433,6 +495,8 @@ final class BLEManager: NSObject, ObservableObject {
     guard peripheral == nil, scanID == nil, central.state == .poweredOn,
       reconnect.consume(retry, now: .now()) else { return }
     retryWork = nil
+    diagnostics.attemptedReconnect()
+    checkedRememberedAvailability = true
     let saved = central.retrievePeripherals(withIdentifiers: [retry.peripheralID])
       .first { reconnect.matchesRemembered($0.identifier) }
     if let saved {
@@ -441,6 +505,7 @@ final class BLEManager: NSObject, ObservableObject {
       // An advertised TailTune service alone is insufficient to select a device.
       startScan(target: target)
     } else {
+      recordFailure(.rememberedDeviceNotFound)
       connectionState = .idle
     }
   }
@@ -492,7 +557,11 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
     }
     // Restoration is delivered before the first powered-on update.
     if central.state == .unknown, peripheral != nil, !reconnect.bluetoothAvailable { return }
+    if reconnect.bluetoothAvailable, peripheral != nil || reconnect.pending != nil || scanTarget != nil {
+      recordFailure(.bluetoothUnavailable)
+    }
     reconnect.setBluetoothAvailable(false)
+    checkedRememberedAvailability = false
     cancelRetry()
     stopScan()
     candidates.removeAll()
@@ -534,18 +603,18 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
   func centralManager(
     _ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?
   ) {
-    endConnection(peripheral, error: error)
+    endConnection(peripheral, failure: .connectionFailed)
   }
 
   func centralManager(
     _ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?
   ) {
-    endConnection(peripheral, error: error)
+    endConnection(peripheral, failure: .linkLost)
   }
 
-  private func endConnection(_ peripheral: CBPeripheral, error: Error?) {
+  private func endConnection(_ peripheral: CBPeripheral, failure: ConnectionDiagnostics.Failure) {
     guard peripheral === self.peripheral, peripheral.state == .disconnected else { return }
-    if connectionState != .disconnecting { lastTransportError = error?.localizedDescription }
+    if connectionState != .disconnecting, !intentionalDisconnect { recordFailure(failure) }
     resetConnectionState(to: .idle, error: BLEError.disconnected)
     if central.state == .poweredOn, reconnect.matchesRemembered(peripheral.identifier) {
       scheduleReconnect(name: peripheral.name ?? "Samsung")
@@ -600,7 +669,7 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
     guard error == nil,
       let service = peripheral.services?.first(where: { $0.uuid == TailTuneBLEUUID.service })
     else {
-      closeConnection(peripheral, error: BLEError.transport("TailTune BLE service discovery failed."))
+      closeConnection(peripheral, failure: .serviceDiscovery)
       return
     }
     guard initialization?.advance(from: .services, attempt: attempt, now: .now()) == true else {
@@ -621,8 +690,7 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
       let tx = service.characteristics?.first(where: { $0.uuid == TailTuneBLEUUID.tx }),
       tx.properties.contains(.indicate) || tx.properties.contains(.notify)
     else {
-      closeConnection(
-        peripheral, error: BLEError.transport("TailTune BLE characteristics are unavailable."))
+      closeConnection(peripheral, failure: .characteristicDiscovery)
       return
     }
     guard initialization?.advance(from: .characteristics, attempt: attempt, now: .now()) == true
@@ -639,7 +707,7 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
   func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
     guard peripheral === self.peripheral, let discoveredService,
       invalidatedServices.contains(where: { $0 === discoveredService }) else { return }
-    closeConnection(peripheral, error: BLEError.transport("TailTune BLE service changed."))
+    closeConnection(peripheral, failure: .serviceChanged)
   }
 
   func peripheral(
@@ -649,7 +717,7 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
     guard peripheral === self.peripheral, peripheral.state == .connected,
       characteristic === txCharacteristic else { return }
     guard error == nil, characteristic.isNotifying else {
-      closeConnection(peripheral, error: BLEError.transport("TailTune BLE subscription failed."))
+      closeConnection(peripheral, failure: .subscription)
       return
     }
     beginProtocolInitialization(peripheral)
@@ -668,8 +736,8 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
   ) {
     guard peripheral === self.peripheral, peripheral.state == .connected,
       characteristic === txCharacteristic else { return }
-    if let error {
-      lastTransportError = error.localizedDescription
+    if error != nil {
+      recordFailure(.receiveFailed)
       return
     }
     if let data = characteristic.value { handleIncoming(data) }
@@ -680,8 +748,8 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
   ) {
     guard peripheral === self.peripheral, peripheral.state == .connected,
       characteristic === rxCharacteristic, writeQueue.acknowledgeWrite() else { return }
-    if let error {
-      closeConnection(peripheral, error: BLEError.transport(error.localizedDescription))
+    if error != nil {
+      closeConnection(peripheral, failure: .writeFailed)
       return
     }
     pumpWrites(peripheral: peripheral, characteristic: characteristic)

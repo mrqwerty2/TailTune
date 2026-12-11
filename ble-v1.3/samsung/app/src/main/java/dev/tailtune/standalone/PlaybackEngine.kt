@@ -359,6 +359,7 @@ internal class PlaybackEngine(
         val volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / volMax
         val device = JSONObject().put("name", android.os.Build.MODEL)
             .put("navidromeOnline", navidromeOnline)
+            .put("appVersion", BuildConfig.VERSION_NAME)
         battery.read().addTo(device)
         networkStatus()?.addTo(device)
         JSONObject()

@@ -23,3 +23,7 @@ The same `device` object can carry the following optional v1.5 fields.
 | `networkMetered` | True for a metered route, false for an unmetered route, or null when unavailable |
 
 An absent or unrecognized availability value means the information is unavailable. The app-default network takes precedence. When the default is absent or blocked, an accessible Wi-Fi or Ethernet fallback can be reported as local. Samsung queues updates on changes reported by Android. This is separate from `navidromeOnline`, and the BLE wire version remains 1.
+
+## App versions
+
+Samsung includes its Gradle `versionName` as the optional `device.appVersion` field in snapshots and state events. Older peers may omit it. The iPhone diagnostics report accepts only a numeric three-component version and shows unknown when the field is absent or malformed.

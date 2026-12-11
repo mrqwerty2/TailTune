@@ -74,3 +74,10 @@ Samsung observes Android’s app-default network and visible local Wi-Fi or Ethe
 
 - All 26 Android and 55 Swift host tests passed, including six Android and four Swift network regressions. The Android debug APK built, and the full iPhone source type-checked against the iOS SDK. Independent review added protection for blocked network access when capabilities stay the same.
 - Physical checks remain for Wi-Fi without internet, captive portals, metered Wi-Fi and changes between routes while BLE stays connected. See [BLE protocol notes](../../ble-v1.3/PROTOCOL.md).
+
+## Issue 11 · Connection diagnostics · DONE
+
+The iPhone Bluetooth screen links to diagnostics for the current app session. It shows BLE state, remembered Samsung availability, successful connection and request times, retries, pending requests, last verified protocol, battery and network status, and both app versions. Error history holds eight entries and groups consecutive repeats. Copy Diagnostics uses fixed categories, relative times and numeric app versions. The local-only clipboard item expires after ten minutes.
+
+- All 60 Swift and 26 Android host tests passed, including five new tests for diagnostic updates, history limits and sanitized export. Android built the debug APK, and the full iPhone source type-checked against the iOS SDK. Independent review led to reporting an incompatible protocol response immediately instead of letting it become a timeout.
+- Physical checks remain for live connection counters, app versions over BLE, and copying and pasting the report on iPhone.

@@ -17,8 +17,8 @@ struct ConnectionView: View {
           model.ble.connectionState.title,
           systemImage: model.ble.connectionState.isReady
             ? "checkmark.circle.fill" : "antenna.radiowaves.left.and.right")
-        if let error = model.ble.lastTransportError {
-          Text(error).font(.caption).foregroundStyle(.secondary)
+        if let failure = model.ble.latestFailure {
+          Text(failure.rawValue).font(.caption).foregroundStyle(.secondary)
         }
       }
 
@@ -72,6 +72,10 @@ struct ConnectionView: View {
             Label("Scan again", systemImage: "arrow.clockwise")
           }
         }
+      }
+
+      Section {
+        NavigationLink("Diagnostics") { DiagnosticsView() }
       }
 
       Section("How it works") {

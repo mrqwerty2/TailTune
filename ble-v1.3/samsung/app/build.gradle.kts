@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "dev.tailtune.standalone"
     compileSdk = 35
+    buildFeatures { buildConfig = true }
 
     defaultConfig {
         applicationId = "dev.tailtune.standalone"
