@@ -29,7 +29,18 @@ struct DeviceInfo: Codable, Equatable, Sendable {
   let name: String?
   let batteryPercent: Int?
   let charging: Bool?
+  let batteryStatus: String?
   let navidromeOnline: Bool?
+
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    name = try fields.decodeIfPresent(String.self, forKey: .name)
+    navidromeOnline = try fields.decodeIfPresent(Bool.self, forKey: .navidromeOnline)
+    // Invalid optional telemetry must not prevent playback state from decoding.
+    batteryPercent = try? fields.decode(Int.self, forKey: .batteryPercent)
+    charging = try? fields.decode(Bool.self, forKey: .charging)
+    batteryStatus = try? fields.decode(String.self, forKey: .batteryStatus)
+  }
 }
 
 struct Snapshot: Codable, Equatable, Sendable {

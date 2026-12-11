@@ -7,9 +7,6 @@ import android.media.AudioFocusRequest
 import android.media.MediaPlayer
 import android.net.ConnectivityManager
 import android.net.Uri
-import android.os.BatteryManager
-import android.content.Intent
-import android.content.IntentFilter
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -31,6 +28,7 @@ class PlaybackEngine(
     private val audio = context.getSystemService(AudioManager::class.java)
     private var player: MediaPlayer? = null
     private var prepared = false
+    private val battery = SamsungBatteryReader(context)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val audioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -356,23 +354,11 @@ class PlaybackEngine(
         val position = if (prepared) runCatching { player?.currentPosition ?: 0 }.getOrDefault(0) else 0
         val duration = if (prepared) runCatching { player?.duration ?: 0 }.getOrDefault(0)
             else current?.durationMs?.toInt() ?: 0
-        val batteryManager = context.getSystemService(BatteryManager::class.java)
-        val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        val battery = if (level >= 0 && scale > 0) (100.0 * level / scale).toInt().coerceIn(0, 100)
-            else batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-        val charging = if (sticky != null) {
-            val status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-            status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-        } else batteryManager.isCharging
         val volMax = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / volMax
         JSONObject()
-            .put("device", JSONObject().put("name", android.os.Build.MODEL)
-                .put("batteryPercent", if (battery in 0..100) battery else JSONObject.NULL)
-                .put("charging", charging)
-                .put("navidromeOnline", navidromeOnline))
+            .put("device", battery.read().addTo(JSONObject().put("name", android.os.Build.MODEL)
+                .put("navidromeOnline", navidromeOnline)))
             .put("playback", JSONObject()
                 .put("isPlaying", playing).put("positionMs", position.coerceAtLeast(0))
                 .put("durationMs", duration.coerceAtLeast(0))

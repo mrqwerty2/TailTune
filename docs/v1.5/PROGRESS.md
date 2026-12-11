@@ -60,3 +60,10 @@ MusicService owns one playback engine, and GATT recovery stays within the BLE tr
 
 - Android debug APK built with the existing package ID. All 16 Android host tests passed, including 11 new tests for offline selection, failed and late downloads, focus, and publishing through BLE disconnect and recovery. Independent review identified the remote wait and transient focus issues, both addressed.
 - Physical verification remains pending. Play a downloaded track with a mixed queue, then disconnect the iPhone, interrupt network access, and reconnect after GATT recovery. Check position, queue order, shuffle and repeat, and test transient focus loss followed by a user Pause. Use disposable test media to check decoder errors.
+
+## Issue 09 · Samsung battery status · DONE
+
+Samsung uses Android battery level and charging status, and keeps the legacy BLE fields alongside an optional detailed charging state. The iPhone shows low battery below 15 percent, labels readings from a prior connection or at least 90 seconds old as historical, and shows an unavailable state for missing data. The iPhone uses existing status pushes and manual refresh in place of its repeating BLE poll. Samsung skips battery reads for periodic updates when no client is subscribed.
+
+- All 20 Android and 51 Swift host tests passed, including four new Android and six new Swift battery tests. Android assembled a debug APK and the full iPhone source type-checked against the iOS SDK. Independent review clarified how stale charging state is presented.
+- Physical checks remain for charger plug and unplug, crossing the low-battery threshold, and losing and restoring the BLE link. The additive wire fields are documented in [the BLE protocol notes](../../ble-v1.3/PROTOCOL.md).

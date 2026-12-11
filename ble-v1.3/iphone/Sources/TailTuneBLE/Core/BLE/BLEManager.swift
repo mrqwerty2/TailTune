@@ -175,6 +175,12 @@ final class BLEManager: NSObject, ObservableObject {
     return peripheral != nil && connectionState != .disconnecting
   }
 
+  var readySession: (peripheralID: UUID, id: UUID)? {
+    guard connectionState.isReady, let peripheral, let initialization,
+      initialization.allowsRequests else { return nil }
+    return (peripheral.identifier, initialization.id)
+  }
+
   var hasRememberedDevice: Bool { reconnect.peripheralID != nil }
   var canForgetRememberedDevice: Bool { peripheral == nil && hasRememberedDevice }
 

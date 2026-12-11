@@ -284,6 +284,10 @@ class TailTuneGattServer(
         }
     }
 
+    fun hasSubscribers(): Boolean = synchronized(lock) {
+        generation?.sessions?.hasSubscribers() == true
+    }
+
     fun broadcastState(snapshot: JSONObject) = broadcastEvent("state", snapshot)
 
     fun broadcastQueueChanged() = broadcastEvent("queue_changed", JSONObject())

@@ -31,7 +31,9 @@ class MusicService : Service() {
     private val scanner = Executors.newSingleThreadExecutor()
     private val telemetry = Executors.newSingleThreadExecutor()
     private val statePublisher = PlaybackStatePublisher(telemetry) {
-        gatt?.let { transport -> transport.broadcastState(engine.snapshot()) }
+        gatt?.let { transport ->
+            if (transport.hasSubscribers()) transport.broadcastState(engine.snapshot())
+        }
     }
     private val downloader = Executors.newFixedThreadPool(2)
     private var initialized = false

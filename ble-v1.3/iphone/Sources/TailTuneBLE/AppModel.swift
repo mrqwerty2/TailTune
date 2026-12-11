@@ -3,7 +3,8 @@ import Foundation
 
 @MainActor
 final class AppModel: ObservableObject {
-  @Published var snapshot: Snapshot?
+  @Published private(set) var snapshot: Snapshot?
+  @Published private var batteryReading: BatteryReading?
   @Published var queue: [Track] = []
   @Published var playlists: [Playlist] = []
   @Published var searchResults: [Track] = []
@@ -17,7 +18,6 @@ final class AppModel: ObservableObject {
   let ble = BLEManager()
   private var cancellables: Set<AnyCancellable> = []
   private var progressTimer: Timer?
-  private var deviceStatusTimer: Timer?
   private var isForeground = false
   private var foregroundRefresh: Task<Void, Never>?
   private var localPositionMs = 0
@@ -100,7 +100,6 @@ final class AppModel: ObservableObject {
   private func refreshForegroundSession() {
     guard isForeground, ble.connectionState.isReady else { return }
     foregroundRefresh?.cancel()
-    startDeviceStatusTimer()
     foregroundRefresh = Task { [weak self] in
       guard let self, self.isForeground, !Task.isCancelled else { return }
       await self.refreshAll(refreshSelected: true)
@@ -111,7 +110,6 @@ final class AppModel: ObservableObject {
     foregroundRefresh?.cancel()
     foregroundRefresh = nil
     stopProgressTimer()
-    stopDeviceStatusTimer()
   }
 
   var displayedPositionMs: Int {
@@ -120,8 +118,26 @@ final class AppModel: ObservableObject {
     return playback.positionMs
   }
 
+  func batteryStatus(now: ContinuousClock.Instant = .now) -> BatteryReading.Status {
+    guard ble.hasRememberedDevice, let batteryReading else { return .unavailable }
+    let session = ble.readySession
+    return batteryReading.status(
+      connectedPeripheralID: session?.peripheralID, connectedSessionID: session?.id, now: now
+    )
+  }
+
+  private func applySnapshot(_ value: Snapshot, sessionID: UUID) {
+    guard let session = ble.readySession, session.id == sessionID else { return }
+    snapshot = value
+    batteryReading = BatteryReading.Values(value.device).map {
+      BatteryReading(values: $0, peripheralID: session.peripheralID, sessionID: session.id,
+                     receivedAt: .now)
+    }
+    syncLocalProgress()
+  }
+
   func refreshAll(refreshSelected: Bool = false) async {
-    guard ble.connectionState.isReady else { return }
+    guard let sessionID = ble.readySession?.id else { return }
     isBusy = true
     defer { isBusy = false }
     async let libraryRefresh: Void = refreshPlaylists(refreshSelected: refreshSelected)
@@ -129,11 +145,12 @@ final class AppModel: ObservableObject {
       async let snapshotValue = ble.request(op: "snapshot")
       async let queueValue = ble.request(
         op: "queue", args: ["offset": .int(0), "limit": .int(100)])
-      let (snapshotJSON, queueJSON) = try await (snapshotValue, queueValue)
-      guard ble.connectionState.isReady, !Task.isCancelled else { return }
-      snapshot = try snapshotJSON.decode(Snapshot.self)
+      let latest = try await snapshotValue.decode(Snapshot.self)
+      guard ble.readySession?.id == sessionID, !Task.isCancelled else { return }
+      applySnapshot(latest, sessionID: sessionID)
+      let queueJSON = try await queueValue
+      guard ble.readySession?.id == sessionID, !Task.isCancelled else { return }
       queue = try queueJSON.decode(TrackPage.self).items
-      syncLocalProgress()
       errorMessage = snapshot?.error
     } catch {
       if !Task.isCancelled { errorMessage = error.localizedDescription }
@@ -142,12 +159,15 @@ final class AppModel: ObservableObject {
   }
 
   func refreshSnapshot() async {
-    guard ble.connectionState.isReady else { return }
+    guard let sessionID = ble.readySession?.id else { return }
     do {
-      snapshot = try await ble.request(op: "snapshot").decode(Snapshot.self)
-      syncLocalProgress()
+      let latest = try await ble.request(op: "snapshot").decode(Snapshot.self)
+      guard !Task.isCancelled else { return }
+      applySnapshot(latest, sessionID: sessionID)
     } catch {
-      errorMessage = error.localizedDescription
+      if ble.readySession?.id == sessionID, !Task.isCancelled {
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
@@ -357,9 +377,8 @@ final class AppModel: ObservableObject {
     do {
       switch event.event {
       case "state":
-        if let data = event.data {
-          snapshot = try data.decode(Snapshot.self)
-          syncLocalProgress()
+        if let data = event.data, let sessionID = ble.readySession?.id {
+          applySnapshot(try data.decode(Snapshot.self), sessionID: sessionID)
         }
       case "queue_changed":
         if isForeground { Task { @MainActor in await refreshQueue() } }
@@ -417,21 +436,6 @@ final class AppModel: ObservableObject {
             !Task.isCancelled else { return }
       errorMessage = error.localizedDescription
     }
-  }
-
-  private func startDeviceStatusTimer() {
-    stopDeviceStatusTimer()
-    deviceStatusTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-      Task { @MainActor in
-        guard let self, self.isForeground, self.ble.connectionState.isReady else { return }
-        await self.refreshSnapshot()
-      }
-    }
-  }
-
-  private func stopDeviceStatusTimer() {
-    deviceStatusTimer?.invalidate()
-    deviceStatusTimer = nil
   }
 
   private func syncLocalProgress() {

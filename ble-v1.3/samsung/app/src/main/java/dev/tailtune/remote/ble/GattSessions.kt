@@ -37,6 +37,8 @@ internal class GattSessions<D> {
 
     fun connectedDevices(): List<D> = clients.values.map { it.device }
 
+    fun hasSubscribers(): Boolean = clients.values.any { it.subscribed }
+
     fun subscribed(): List<Session<D>> = clients.values.filter { it.subscribed }
 
     fun subscribe(session: Session<D>, enable: Boolean) {

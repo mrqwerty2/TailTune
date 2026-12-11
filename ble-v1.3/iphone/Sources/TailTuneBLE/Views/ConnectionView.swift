@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ConnectionView: View {
   @EnvironmentObject private var model: AppModel
+  @State private var refreshingStatus = false
 
   private var disconnectLabel: String {
     if model.ble.connectionState.isReady { return "Disconnect and forget" }
@@ -21,17 +22,17 @@ struct ConnectionView: View {
         }
       }
 
-      if model.ble.connectionState.isReady {
-        Section("Samsung status") {
-          if let device = model.snapshot?.device {
-            Label(device.batteryPercent.map { "Battery \($0)%" } ?? "Battery unavailable",
-                  systemImage: device.charging == true ? "battery.100percent.bolt" : "battery.100percent")
-            Text(device.charging == true ? "Charging" : "Not charging")
-              .font(.caption).foregroundStyle(.secondary)
-          } else {
-            Text("Checking Samsung battery…")
+      Section("Samsung status") {
+        SamsungBatteryView()
+        if model.ble.connectionState.isReady {
+          Button("Refresh device status") {
+            refreshingStatus = true
+            Task {
+              defer { refreshingStatus = false }
+              await model.refreshSnapshot()
+            }
           }
-          Button("Refresh device status") { Task { await model.refreshSnapshot() } }
+          .disabled(refreshingStatus)
         }
       }
 
