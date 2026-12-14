@@ -4,7 +4,7 @@
 
 The Samsung/Android device handles Navidrome synchronization, downloads and audio playback. The iPhone acts as a lightweight SwiftUI remote for the library, playlists, queue and playback controls. **Audio does not travel over BLE**: headphones and speakers remain connected to the Android phone.
 
-> **v1.5.0 development preview.** The Connectivity Update improves BLE reconnection, offline playback, playlist caching, and device diagnostics. Automatic boot recovery and physical-device acceptance are still open. See the [release notes](docs/releases/v1.5.0.md) and [acceptance checklist](docs/v1.5/TEST_MATRIX.md).
+> **v1.5.0 development preview.** The Connectivity Update improves BLE reconnection, offline playback, playlist caching, and device diagnostics. Boot recovery starts after first unlock. Physical-device acceptance is still open. See the [release notes](docs/releases/v1.5.0.md) and [acceptance checklist](docs/v1.5/TEST_MATRIX.md).
 
 ## How it works
 

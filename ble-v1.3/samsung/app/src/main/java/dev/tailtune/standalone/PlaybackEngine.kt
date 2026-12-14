@@ -49,6 +49,34 @@ internal class PlaybackEngine(
     private var downloadTimer: Runnable? = null
     @Volatile var navidromeOnline: Boolean = false
     @Volatile private var closed = false
+    private val checkpoints = PlaybackCheckpointStore(context)
+    private var lastCheckpoint: PlaybackCheckpoint? = null
+    private var resumePosition: Int? = null
+    private var restoringPosition: Int? = null
+    private var checkpointAt: Long? = null
+    private val checkpointTask = Runnable {
+        checkpointAt = null
+        if (!closed) {
+            saveCheckpoint()
+            if (isPlaying()) scheduleCheckpoint(CHECKPOINT_PERIOD_MS)
+        }
+    }
+
+    init {
+        // Restore before serving BLE commands, without opening audio or asking for focus.
+        handler.post {
+            if (closed) return@post
+            val checkpoint = checkpoints.read() ?: return@post
+            val restored = checkpoint.restore(library::find)
+            queue = restored.queue.toMutableList()
+            index = restored.index
+            resumePosition = restored.positionMs.takeIf { index >= 0 && it > 0 }
+            shuffle = checkpoint.shuffle
+            repeat = checkpoint.repeat
+            lastCheckpoint = checkpoint
+            revision++
+        }
+    }
 
     private fun <T> onPlayer(block: () -> T): T {
         if (closed) throw IllegalStateException("Player stopped")
@@ -67,7 +95,36 @@ internal class PlaybackEngine(
     }
 
     private fun active(): LocalSong? = queue.getOrNull(index)
-    private fun notifyChange() { changed() }
+    private fun isPlaying(): Boolean =
+        prepared && runCatching { player?.isPlaying == true }.getOrDefault(false)
+
+    private fun positionMs(): Int = resumePosition ?: if (prepared) {
+        runCatching { player?.currentPosition ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+    } else {
+        0
+    }
+
+    private fun notifyChange() {
+        scheduleCheckpoint(CHECKPOINT_CHANGE_MS)
+        changed()
+    }
+
+    private fun scheduleCheckpoint(delayMs: Long) {
+        if (closed) return
+        val due = SystemClock.uptimeMillis() + delayMs
+        if (checkpointAt?.let { it <= due } == true) return
+        handler.removeCallbacks(checkpointTask)
+        checkpointAt = due
+        handler.postAtTime(checkpointTask, due)
+    }
+
+    private fun saveCheckpoint() {
+        if (queue.size > PlaybackCheckpoint.QUEUE_LIMIT) return
+        val checkpoint = PlaybackCheckpoint(queue.map { it.id }, index, positionMs(), shuffle, repeat)
+        if (checkpoint != lastCheckpoint && !closed && checkpoints.save(checkpoint)) {
+            lastCheckpoint = checkpoint
+        }
+    }
 
     private fun requestAudioFocus(): Boolean {
         lateinit var request: AudioFocusRequest
@@ -106,7 +163,7 @@ internal class PlaybackEngine(
     }
 
     private fun startPreparedAudio() {
-        if (!prepared || !focus.wantsPlayback) return
+        if (!prepared || restoringPosition != null || !focus.wantsPlayback) return
         val mp = player ?: return
         try {
             if (focus.canStart() && !mp.isPlaying) mp.start()
@@ -135,6 +192,7 @@ internal class PlaybackEngine(
         val old = player
         player = null
         prepared = false
+        restoringPosition = null
         runCatching { old?.release() }
     }
 
@@ -144,11 +202,12 @@ internal class PlaybackEngine(
         startAt(newIndex)
     }
 
-    private fun startAt(newIndex: Int) {
+    private fun startAt(newIndex: Int, position: Int? = null) {
         val song = queue.getOrNull(newIndex) ?: return
         index = newIndex
         val expectedVersion = ++requestVersion
         releasePlayer()
+        resumePosition = position
         cancelDownloadTimer()
         download.cancel()
         failure = null
@@ -216,8 +275,12 @@ internal class PlaybackEngine(
             mp.setOnPreparedListener { ready ->
                 if (!isCurrent(ready, expectedVersion)) return@setOnPreparedListener
                 prepared = true
-                startPreparedAudio()
-                notifyChange()
+                finishRestoreSeek(ready)
+            }
+            mp.setOnSeekCompleteListener { ready ->
+                if (isCurrent(ready, expectedVersion) && restoringPosition != null) {
+                    finishRestoreSeek(ready)
+                }
             }
             mp.setOnCompletionListener { completed ->
                 if (isCurrent(completed, expectedVersion) && focus.wantsPlayback) {
@@ -231,6 +294,24 @@ internal class PlaybackEngine(
             mp.prepareAsync()
         } catch (_: Exception) {
             failTrack("Could not open music file")
+        }
+    }
+
+    private fun finishRestoreSeek(mp: MediaPlayer) {
+        try {
+            val target = resumePosition?.coerceAtMost(mp.duration.coerceAtLeast(0)) ?: 0
+            val completed = restoringPosition
+            if (target != completed && (target > 0 || completed != null)) {
+                restoringPosition = target
+                mp.seekTo(target.toLong(), MediaPlayer.SEEK_CLOSEST)
+            } else {
+                restoringPosition = null
+                resumePosition = null
+                startPreparedAudio()
+            }
+            notifyChange()
+        } catch (_: IllegalStateException) {
+            failTrack("Could not resume audio")
         }
     }
 
@@ -295,7 +376,7 @@ internal class PlaybackEngine(
 
     fun addToQueue(id: String): JSONObject = onPlayer {
         val track = library.find(id) ?: throw IllegalArgumentException("Track not found")
-        if (queue.size >= 20000) throw IllegalArgumentException("Queue full")
+        if (queue.size >= PlaybackCheckpoint.QUEUE_LIMIT) throw IllegalArgumentException("Queue full")
         queue.add(track)
         revision++
         notifyChange()
@@ -317,7 +398,8 @@ internal class PlaybackEngine(
                             failure = null
                             startPreparedAudio()
                         } else if (!download.isPending && player == null && index in queue.indices) {
-                            startSelection(index)
+                            advancePlan = null
+                            startAt(index, resumePosition)
                         }
                     }
                 }
@@ -326,9 +408,14 @@ internal class PlaybackEngine(
                 "previous" -> if (queue.isNotEmpty()) {
                     startSelection((index - 1).coerceAtLeast(0))
                 }
-                "seek" -> if (prepared) {
-                    val duration = player?.duration ?: 0
-                    player?.seekTo((value ?: 0).coerceIn(0, duration.coerceAtLeast(0)))
+                "seek" -> active()?.let { track ->
+                    val duration = player?.takeIf { prepared }?.duration
+                        ?: track.durationMs.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+                    val target = (value ?: 0).coerceIn(0, duration.coerceAtLeast(0))
+                    when {
+                        restoringPosition != null || !prepared -> resumePosition = target
+                        else -> player?.seekTo(target)
+                    }
                 }
                 "volume" -> {
                     val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -351,8 +438,6 @@ internal class PlaybackEngine(
 
     fun snapshot(): JSONObject = onPlayer {
         val current = active()
-        val playing = prepared && runCatching { player?.isPlaying == true }.getOrDefault(false)
-        val position = if (prepared) runCatching { player?.currentPosition ?: 0 }.getOrDefault(0) else 0
         val duration = if (prepared) runCatching { player?.duration ?: 0 }.getOrDefault(0)
             else current?.durationMs?.toInt() ?: 0
         val volMax = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -365,7 +450,7 @@ internal class PlaybackEngine(
         JSONObject()
             .put("device", device)
             .put("playback", JSONObject()
-                .put("isPlaying", playing).put("positionMs", position.coerceAtLeast(0))
+                .put("isPlaying", isPlaying()).put("positionMs", positionMs())
                 .put("durationMs", duration.coerceAtLeast(0))
                 .put("volume", volume).put("shuffle", shuffle).put("repeatMode", repeat.wireValue)
                 .put("current", current?.json() ?: JSONObject.NULL))
@@ -378,6 +463,7 @@ internal class PlaybackEngine(
         // Release on player Looper, not on BLE Binder thread or UI thread.
         closed = true
         handler.post {
+            handler.removeCallbacks(checkpointTask)
             cancelDownloadTimer()
             download.cancel()
             focus.pause()
@@ -387,5 +473,7 @@ internal class PlaybackEngine(
     }
     private companion object {
         const val REMOTE_ADVANCE_WAIT_MS = 8_000L
+        const val CHECKPOINT_CHANGE_MS = 1_000L
+        const val CHECKPOINT_PERIOD_MS = 15_000L
     }
 }

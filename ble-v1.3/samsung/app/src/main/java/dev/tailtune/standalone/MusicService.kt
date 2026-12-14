@@ -11,6 +11,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
@@ -55,7 +56,8 @@ class MusicService : Service() {
         }
     }
     private val downloader = Executors.newFixedThreadPool(2)
-    private var initialized = false
+    private val startup = StartupOnce()
+    private var foreground = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val batchGeneration = AtomicLong(0)
     private val activeTransfers = AtomicInteger(0)
@@ -63,7 +65,7 @@ class MusicService : Service() {
     private fun finishTransfer() { if (activeTransfers.decrementAndGet() <= 0) transferIdle() }
     private val batteryTick = object : Runnable {
         override fun run() {
-            if (initialized) statePublisher.changed()
+            if (gatt != null) statePublisher.changed()
             mainHandler.postDelayed(this, 30_000)
         }
     }
@@ -72,6 +74,12 @@ class MusicService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL, "TailTune player", NotificationManager.IMPORTANCE_LOW)
+        )
+    }
+
+    private fun initialize() {
         secrets = NavidromeSecrets(this)
         cache = NavidromeCache(this)
         library = MusicLibrary(this, cache)
@@ -82,12 +90,28 @@ class MusicService : Service() {
             this, library, changed = statePublisher::changed, fetchRemote = ::fetchRemote,
             networkStatus = { networkMonitor.status },
         )
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "TailTune player", NotificationManager.IMPORTANCE_LOW)
-        )
-        startForeground(73, notification())
         networkMonitor.start()
+        initBle()
         mainHandler.postDelayed(batteryTick, 30_000)
+    }
+
+    private fun promote(bootOrRestart: Boolean): Boolean {
+        if (foreground) return true
+        val mode = bootForegroundMode(bootOrRestart)
+        if (mode == BootRecovery.ForegroundMode.UNAVAILABLE) return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val type = if (mode == BootRecovery.ForegroundMode.CONNECTED_DEVICE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                }
+                startForeground(73, notification(), type)
+            } else {
+                startForeground(73, notification())
+            }
+            foreground = true
+        }.isSuccess
     }
 
     private fun notification(): Notification {
@@ -102,8 +126,18 @@ class MusicService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
-        if (!initialized) initBle()
-        else if (intent?.action == ACTION_START) reconcileBle()
+        if (!promote(bootOrRestart = intent == null || intent.action == ACTION_BOOT)) {
+            updateStatus("TailTune could not start. Open the app and check Bluetooth permissions.")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        val alreadyRunning = gatt != null
+        if (!runCatching { startup.run(::initialize) }.getOrDefault(false)) {
+            updateStatus("TailTune could not initialize its local player.")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (alreadyRunning && intent?.action == ACTION_START) reconcileBle()
         when (intent?.action) {
             ACTION_SYNC -> syncNavidrome()
             ACTION_DOWNLOAD -> downloadBatch(intent.getIntExtra(EXTRA_COUNT, 25).coerceIn(1, 100), null)
@@ -123,7 +157,6 @@ class MusicService : Service() {
     }
 
     private fun initBle() {
-        initialized = true
         val api = CallbackTailTuneBleApi(
             snapshotBlock = { engine.snapshot() },
             queueBlock = { offset, limit -> engine.queue(offset, limit) },
@@ -330,7 +363,7 @@ class MusicService : Service() {
     }
 
     override fun onDestroy() {
-        networkMonitor.close()
+        if (::networkMonitor.isInitialized) networkMonitor.close()
         if (observingBluetooth) unregisterReceiver(bluetoothReceiver)
         val transport = gatt
         gatt = null
@@ -341,11 +374,12 @@ class MusicService : Service() {
         scanner.shutdownNow()
         telemetry.shutdownNow()
         downloader.shutdownNow()
-        engine.close()
+        if (::engine.isInitialized) engine.close()
         super.onDestroy()
     }
 
     companion object {
+        const val ACTION_BOOT = "dev.tailtune.standalone.BOOT"
         const val ACTION_START = "dev.tailtune.standalone.START"
         const val ACTION_STOP = "dev.tailtune.standalone.STOP"
         const val ACTION_SYNC = "dev.tailtune.standalone.SYNC_NAVIDROME"

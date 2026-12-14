@@ -22,6 +22,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 
 /** Navidrome-only control center. Cache controls never modify files on the Navidrome server. */
@@ -96,6 +97,14 @@ class MainActivity : Activity() {
         root.addView(label("Samsung player  •  Navidrome library  •  iPhone BLE remote", 12f, muted))
         battery = label("Samsung battery  —", 14f, accent, true)
         root.addView(battery)
+
+        val boot = BootPreferences(this)
+        root.addView(Switch(this).apply {
+            text = "Start on Boot"
+            setTextColor(Color.WHITE)
+            isChecked = boot.enabled
+            setOnCheckedChangeListener { _, enabled -> boot.enabled = enabled }
+        })
 
         val syncCard = section(root, "NAVIDROME ACCOUNT", "Connect to your private music server")
         server = input("Server URL — https://… or private Tailscale / LAN address")

@@ -44,15 +44,13 @@ TailTune stores the CoreBluetooth UUID after protocol readiness using the existi
 - All 45 Swift tests passed, including five new tests for legacy storage, reopen, exact-match fallback, invalid values, and changing or forgetting a device. The full iPhone source type-checked against the iOS SDK.
 - Independent review clarified when cancelling also forgets the saved device. Physical-device app relaunch, restoration, and stale-identifier recovery remain unverified.
 
-## Issue #07 · Automatic Boot Recovery · P0 · BACKLOG
+## Issue #07 · Automatic Boot Recovery · P0 · DONE
 
-Wait for the current task to finish and for Issue #07 to be selected before implementation.
+After first unlock, Android starts the existing foreground service from `BOOT_COMPLETED` when **Start on Boot** is enabled (the default). The service stays available while Bluetooth is off and reuses the existing radio-state handling to advertise once Bluetooth is available. The iPhone uses its existing remembered-device reconnect path.
 
-- Start TailTune’s supported BLE service after Samsung reboots, including after battery depletion, through `BOOT_COMPLETED` and the appropriate manifest permissions. Add a persistent **Start on Boot** setting enabled by default.
-- Investigate Direct Boot and document what can run before first unlock. Respect foreground-service start and service-type restrictions for the Galaxy M30s Android version and the app’s target SDK. Resume advertising when Bluetooth becomes available so the iPhone can reconnect without opening TailTune on Samsung. Keep a single service instance and GATT server.
-- Periodically save the playback queue, last track, and position so they can survive unexpected power loss. Restore available state from the existing offline library where supported, with playback paused by default. Recovery must work without Wi-Fi, mobile data, or Navidrome.
-- Add targeted regression tests for startup policy, the setting, delayed Bluetooth availability, duplicate startup, and offline playback-state restoration. Record physical checks for reboot after battery depletion, first unlock, iPhone reconnection without opening the Samsung app, and paused playback restoration with networking disabled.
-- Preserve app data, downloaded songs, signing keys, ADB authorizations, and scrcpy access. Use supported Android APIs, keep device security and screen-lock settings intact, and obtain approval before rebooting the physical Samsung.
+- Playback checkpoints capture the ordered queue, selected slot, position, shuffle, and repeat. Changes are saved after about one second and position is saved every 15 seconds during playback. Recovery loads tracks from the local catalog, stays paused, and needs no network. A sudden loss of power can lose the most recent changes. Restoration supports queues of up to 20,000 entries.
+- All 36 Android host tests passed, including nine new tests. The debug APK built. The new tests cover boot dispatch, the default and opt-out policy, launch rejection, duplicate initialization, foreground types, and offline checkpoint restoration. Focused review corrected repeated initialization after a partial startup failure and overlapping seeks during position restoration.
+- Galaxy M30s reboot, power-loss and first-unlock behavior, iPhone reconnection, and paused offline playback remain pending. See the [acceptance checklist](TEST_MATRIX.md) and [platform limitations](../releases/v1.5.0.md).
 
 ## Issue 08 · Offline playback continuity · DONE
 
@@ -84,7 +82,7 @@ The iPhone Bluetooth screen links to diagnostics for the current app session. It
 
 ## Issue 12 · Release preparation · BLOCKED
 
-Version metadata, local integration verification, and draft PR materials are complete. Automatic Boot Recovery (Issue #07) remains a P0 backlog item, and the physical-device acceptance checklist is open. The BLE service can recover a radio toggle while it is running. This recovery does not start TailTune after reboot.
+Version metadata, local integration verification, and draft PR materials are complete. Physical-device acceptance, including Issue #07 boot recovery, remains open.
 
 - Independent integration review led to cancellation and a 24-request limit on iPhone, recovery from a missing write acknowledgment, a bounded per-connection duplicate-ID window on Android, and serialized GATT registration and teardown. The review also confirmed the boot recovery gap.
 - All 27 Android unit tests and 62 Swift host tests passed. Android produced a verified debug APK with package `dev.tailtune.standalone`, version 1.5.0 and version code 6. Swift tests ran in external scratch directories. `xtool dev build` produced the full unsigned arm64 iPhone app with bundle ID `dev.mahimn.tailtuneble`, version 1.5.0 and build 6.

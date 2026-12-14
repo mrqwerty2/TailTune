@@ -8,7 +8,7 @@
 - Keep offline playback independent of the BLE link. Continue through available downloads when later tracks cannot be fetched, and respect Android audio focus.
 - Show Samsung battery, network availability, and app versions through optional BLE v1 fields. Add connection diagnostics with a sanitized copy option.
 
-Automatic boot recovery and physical-device acceptance remain open. See the [draft release notes](docs/releases/v1.5.0.md).
+Automatic boot recovery starts BLE after first unlock and restores playback paused. Physical-device acceptance remains open. See the [draft release notes](docs/releases/v1.5.0.md).
 
 ## 0.6.0 — split-service + native iOS controller
 
