@@ -82,7 +82,7 @@ The iPhone Bluetooth screen links to diagnostics for the current app session. It
 
 ## Issue 12 · Release preparation · BLOCKED
 
-Version metadata, local integration verification, and draft PR materials are complete. Physical-device acceptance, including Issue #07 boot recovery, remains open.
+Version metadata, local integration verification, and draft PR materials are complete. Physical-device acceptance remains open. See the final verification entry below for the current source baseline.
 
 - Independent integration review led to cancellation and a 24-request limit on iPhone, recovery from a missing write acknowledgment, a bounded per-connection duplicate-ID window on Android, and serialized GATT registration and teardown. The review also confirmed the boot recovery gap.
 - All 27 Android unit tests and 62 Swift host tests passed. Android produced a verified debug APK with package `dev.tailtune.standalone`, version 1.5.0 and version code 6. Swift tests ran in external scratch directories. `xtool dev build` produced the full unsigned arm64 iPhone app with bundle ID `dev.mahimn.tailtuneble`, version 1.5.0 and build 6.
@@ -106,3 +106,13 @@ The Navidrome adapter dropped cover IDs and additional album and artist fields, 
 - Samsung keeps its existing offline Navidrome index and up to 64 MiB of 384-pixel artwork fetched on demand. iPhone reuses the existing track and playlist models and keeps the v1.4/v1.5 BLE playlist cache as a fallback. Wi-Fi sync downloads only changed buckets, atomically commits complete revisions and reuses staged buckets on retry. Artwork uses stable IDs, conditional refresh and a separate 64 MiB limit. Clearing artwork affects only the iPhone artwork directory.
 - All 44 Android and 76 Swift host tests passed, including eight new Android and seven new Swift tests. The Android debug APK and complete unsigned iOS app built. Focused review corrected stale metadata publication, artwork backoff, listener shutdown and request deadlines.
 - First-time artwork fetch requires Navidrome. Foreground artwork sync limits each pass. Guest Wi-Fi isolation and IPv6-only networks can prevent direct pairing and synchronization. Actual pairing, certificate negotiation, permission prompts, hotspot operation and in-place renewal persistence remain pending on hardware. See the [device acceptance checklist](TEST_MATRIX.md).
+
+
+## Final v1.5.0 release-candidate verification
+
+Implementation for Issues 01–11, 13 and 14 is present. Issue 06 persists the CoreBluetooth identifier after protocol readiness, restores it across launches, scans for that exact saved ID when retrieval fails, and clears it on explicit forget. Issue 12 covers release verification and remains open for device acceptance.
+
+- On application source `eb65a52`, a clean Android rerun passed all 44 tests and built a signature-verified debug APK. A fresh Swift scratch build passed all 76 host tests. `xtool dev build` built the complete unsigned iPhone app. Package IDs are `dev.tailtune.standalone` and `dev.mahimn.tailtuneble`. Both builds report version 1.5.0 and build 6. The Android Gradle and iPhone xtool signing configuration matches the previous integration baseline.
+- Focused review covered first-unlock boot and paused restore, renewal scheduling, certificate pinning and bearer authorization, read-only metadata routes, interrupted sync, and bounded artwork storage. The reviewed changes contain no detected committed credentials or generated build output. No release-blocking source defect was confirmed.
+- The prior Android pull-request check for `eb65a52` failed while resolving the Kotlin Gradle plugin. Its Android push check and fresh local build passed. Use the checks on draft PR #7 for the final commit status.
+- Signed-device acceptance still needs an approved in-place update, reboot and first unlock, iPhone reconnect, paused offline playback, real provisioning expiry and notification delivery, Wi-Fi pairing and revocation, hotspot reachability, and offline artwork after a signing renewal. See the [test matrix](TEST_MATRIX.md).
