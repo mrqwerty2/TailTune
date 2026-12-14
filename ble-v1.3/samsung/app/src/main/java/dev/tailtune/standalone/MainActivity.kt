@@ -106,6 +106,32 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, enabled -> boot.enabled = enabled }
         })
 
+        val metadataPairing = MetadataPairing(this)
+        val metadataCard = section(root, "WI-FI METADATA", "Pair the iPhone from Connect → Metadata & Storage")
+        metadataCard.addView(button("Show pairing code") {
+            val code = metadataPairing.code()
+            if (code == null) {
+                if (metadataPairing.token == null) metadataPairing.rotate()
+                startAction(MusicService.ACTION_METADATA)
+                AlertDialog.Builder(this).setMessage("Enable local Wi-Fi or a hotspot, then try again when the service is ready.")
+                    .setPositiveButton("OK", null).show()
+            } else {
+                AlertDialog.Builder(this).setTitle("Private pairing code")
+                    .setMessage("Copy this code to your own iPhone using a private channel.\n\n$code")
+                    .setPositiveButton("Copy") { _, _ ->
+                        val clip = android.content.ClipData.newPlainText("TailTune pairing", code)
+                        clip.description.extras = android.os.PersistableBundle().apply {
+                            putBoolean("android.content.extra.IS_SENSITIVE", true)
+                        }
+                        getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(clip)
+                    }.setNegativeButton("Cancel", null).show()
+            }
+        })
+        metadataCard.addView(button("Revoke Wi-Fi pairing") {
+            metadataPairing.disable()
+            startAction(MusicService.ACTION_METADATA)
+        })
+
         val syncCard = section(root, "NAVIDROME ACCOUNT", "Connect to your private music server")
         server = input("Server URL — https://… or private Tailscale / LAN address")
         user = input("Username")

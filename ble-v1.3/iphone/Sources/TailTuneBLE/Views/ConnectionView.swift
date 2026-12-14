@@ -78,6 +78,8 @@ struct ConnectionView: View {
         NavigationLink("Diagnostics") { DiagnosticsView() }
       }
 
+      MetadataStorageSection()
+
       SigningRenewalSection()
 
       Section("How it works") {

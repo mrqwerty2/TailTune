@@ -16,6 +16,28 @@ final class AppModel: ObservableObject {
   @Published var errorMessage: String?
 
   let ble = BLEManager()
+  let metadata = MetadataSync()
+  @Published private(set) var lastTrack: Track?
+
+  var visiblePlaylists: [Playlist] {
+    guard !ble.connectionState.isReady, let cached = metadata.snapshot else { return playlists }
+    let all = Playlist(id: "navidrome", name: "All Navidrome songs", songCount: cached.tracks.count)
+    return cached.playlists.map(\.playlist) + [all] + playlists.filter { $0.id == "downloaded" }
+  }
+
+  var legacyCachedTrackCount: Int {
+    Set(playlistCache.values.flatMap { $0.tracks.map(\.id) }).count
+  }
+
+  var presentationTrack: Track? {
+    ble.connectionState.isReady ? snapshot?.playback.current : lastTrack
+  }
+
+  var visiblePlaylistTracks: [Track] {
+    if !ble.connectionState.isReady, let id = selectedPlaylist?.id,
+       let tracks = metadata.snapshot?.tracks(in: id) { return tracks }
+    return selectedPlaylistTracks
+  }
   private var cancellables: Set<AnyCancellable> = []
   private var progressTimer: Timer?
   private var isForeground = false
@@ -66,6 +88,9 @@ final class AppModel: ObservableObject {
 
   init() {
     restorePlaylistCache()
+    if let data = UserDefaults.standard.data(forKey: "lastDisplayedTrack") {
+      lastTrack = try? JSONDecoder().decode(Track.self, from: data)
+    }
     ble.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -94,6 +119,7 @@ final class AppModel: ObservableObject {
     guard isForeground != active else { return }
     isForeground = active
     ble.setForeground(active)
+    metadata.setForeground(active)
     if active { refreshForegroundSession() } else { stopForegroundRefresh() }
   }
 
@@ -129,6 +155,13 @@ final class AppModel: ObservableObject {
   private func applySnapshot(_ value: Snapshot, sessionID: UUID) {
     guard let session = ble.readySession, session.id == sessionID else { return }
     snapshot = value
+    metadata.updateBLEHost(value.device?.metadataHost)
+    if let track = value.playback.current, track != lastTrack {
+      lastTrack = track
+      if let data = try? JSONEncoder().encode(track) {
+        UserDefaults.standard.set(data, forKey: "lastDisplayedTrack")
+      }
+    }
     batteryReading = BatteryReading.Values(value.device).map {
       BatteryReading(values: $0, peripheralID: session.peripheralID, sessionID: session.id,
                      receivedAt: .now)
@@ -242,7 +275,7 @@ final class AppModel: ObservableObject {
   private func loadPlaylist(
     _ requested: Playlist, forceRefresh: Bool, loadNextPage: Bool
   ) async {
-    guard let playlist = playlists.first(where: { $0.id == requested.id }) ??
+    guard let playlist = visiblePlaylists.first(where: { $0.id == requested.id }) ??
       (hasAuthoritativePlaylistCatalog ? nil : requested) else { return }
     invalidatePlaylistRequests()
     let requestID = playlistRequestID
@@ -357,6 +390,8 @@ final class AppModel: ObservableObject {
       searchResults = []
       return
     }
+    let cached = metadata.snapshot?.search(query) ?? []
+    guard ble.connectionState.isReady else { searchResults = cached; return }
     do {
       let page: TrackPage = try await ble.request(
         op: "search",
@@ -365,7 +400,9 @@ final class AppModel: ObservableObject {
       guard query == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
       searchResults = page.items
     } catch {
-      errorMessage = error.localizedDescription
+      guard query == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+      if metadata.snapshot != nil { searchResults = cached }
+      else { errorMessage = error.localizedDescription }
     }
   }
 
@@ -383,6 +420,7 @@ final class AppModel: ObservableObject {
       case "queue_changed":
         if isForeground { Task { @MainActor in await refreshQueue() } }
       case "library_changed":
+        metadata.libraryChanged()
         // Reject outstanding results as soon as the server reports a library change.
         playlistCatalogRequestID = UUID()
         invalidatePlaylistRequests()

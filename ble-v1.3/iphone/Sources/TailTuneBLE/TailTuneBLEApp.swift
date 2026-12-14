@@ -10,6 +10,7 @@ struct TailTuneBLEApp: App {
     WindowGroup {
       RootView()
         .environmentObject(model)
+        .environmentObject(model.metadata)
         .onChange(of: scenePhase, initial: true) { _, phase in
           if phase == .active {
             model.setForeground(true)

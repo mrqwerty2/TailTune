@@ -6,13 +6,22 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
   let artist: String?
   let album: String?
   let durationMs: Int?
-  let downloaded: Bool?
+  var downloaded: Bool?
+  var artworkID: String? = nil
+  var albumID: String? = nil
+  var artistID: String? = nil
+  var albumArtist: String? = nil
+  var year: Int? = nil
+  var genre: String? = nil
+  var trackNumber: Int? = nil
+  var discNumber: Int? = nil
 }
 
 struct Playlist: Codable, Identifiable, Hashable, Sendable {
   let id: String
   let name: String
   let songCount: Int?
+  var artworkID: String? = nil
 }
 
 struct PlaybackInfo: Codable, Equatable, Sendable {
@@ -40,6 +49,7 @@ struct DeviceInfo: Codable, Equatable, Sendable {
   let networkAvailability: NetworkAvailability?
   let networkWifi: Bool?
   let networkMetered: Bool?
+  let metadataHost: String?
 
   init(from decoder: Decoder) throws {
     let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -53,6 +63,7 @@ struct DeviceInfo: Codable, Equatable, Sendable {
     networkAvailability = try? fields.decode(NetworkAvailability.self, forKey: .networkAvailability)
     networkWifi = try? fields.decode(Bool.self, forKey: .networkWifi)
     networkMetered = try? fields.decode(Bool.self, forKey: .networkMetered)
+    metadataHost = try? fields.decode(String.self, forKey: .metadataHost)
   }
 }
 

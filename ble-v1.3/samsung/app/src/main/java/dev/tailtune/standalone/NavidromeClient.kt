@@ -1,20 +1,21 @@
 package dev.tailtune.standalone
 
 import java.io.IOException
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class RemotePlaylist(val id: String, val name: String, val trackIds: List<String>) {
-    fun toJson(): JSONObject = JSONObject().put("id", id).put("name", name).put("ids", JSONArray(trackIds))
+data class RemotePlaylist(val id: String, val name: String, val trackIds: List<String>, val coverArt: String? = null) {
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("name", name).put("ids", JSONArray(trackIds)).put("coverArt", coverArt)
     companion object {
         fun fromJson(o: JSONObject): RemotePlaylist? {
             val id = o.optString("id")
             if (id.isBlank()) return null
             val ids = o.optJSONArray("ids") ?: JSONArray()
             return RemotePlaylist(id, o.optString("name", "Playlist"),
-                (0 until ids.length()).mapNotNull { ids.optString(it).takeIf(String::isNotBlank) })
+                (0 until ids.length()).mapNotNull { ids.optString(it).takeIf(String::isNotBlank) }, o.field("coverArt"))
         }
     }
 }
@@ -22,17 +23,46 @@ data class RemotePlaylist(val id: String, val name: String, val trackIds: List<S
 data class RemoteCatalog(val songs: List<RemoteSong>, val playlists: List<RemotePlaylist>)
 
 data class RemoteSong(val id: String, val title: String, val artist: String,
-    val album: String, val durationMs: Long, val suffix: String) {
+    val album: String, val durationMs: Long, val suffix: String,
+    val coverArt: String? = null, val albumId: String? = null, val artistId: String? = null,
+    val albumArtist: String? = null, val year: Int? = null, val genre: String? = null,
+    val trackNumber: Int? = null, val discNumber: Int? = null) {
+    internal fun withCachedMetadata(previous: RemoteSong?): RemoteSong = copy(
+        coverArt = coverArt ?: previous?.coverArt, albumId = albumId ?: previous?.albumId,
+        artistId = artistId ?: previous?.artistId, albumArtist = albumArtist ?: previous?.albumArtist,
+        year = year ?: previous?.year, genre = genre ?: previous?.genre,
+        trackNumber = trackNumber ?: previous?.trackNumber, discNumber = discNumber ?: previous?.discNumber,
+    )
+
+    internal fun withAlbumMetadata(album: RemoteSong): RemoteSong {
+        // Preserve playlist playback fields, especially the suffix used by existing downloads.
+        val enriched = album.withCachedMetadata(this)
+        return enriched.copy(
+            title = title.takeUnless { it == "Unknown" } ?: enriched.title,
+            artist = artist.takeUnless { it == "Unknown" } ?: enriched.artist,
+            album = this.album.takeUnless { it == "Unknown" } ?: enriched.album,
+            durationMs = durationMs.takeIf { it > 0 } ?: enriched.durationMs,
+            suffix = suffix,
+        )
+    }
+
     fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title)
         .put("artist", artist).put("album", album).put("durationMs", durationMs)
-        .put("suffix", suffix)
+        .put("suffix", suffix).put("coverArt", coverArt).put("albumId", albumId)
+        .put("artistId", artistId).put("albumArtist", albumArtist).put("year", year)
+        .put("genre", genre).put("trackNumber", trackNumber).put("discNumber", discNumber)
 
     companion object {
         fun fromJson(o: JSONObject) = RemoteSong(o.getString("id"), o.optString("title", "Unknown"),
             o.optString("artist", "Unknown"), o.optString("album", "Unknown"),
-            o.optLong("durationMs", 0).coerceAtLeast(0), o.optString("suffix", "bin"))
+            o.optLong("durationMs", 0).coerceAtLeast(0), o.optString("suffix", "bin"),
+            o.field("coverArt"), o.field("albumId"), o.field("artistId"), o.field("albumArtist"),
+            o.positive("year"), o.field("genre"), o.positive("trackNumber"), o.positive("discNumber"))
     }
 }
+
+private fun JSONObject.field(key: String) = if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
+private fun JSONObject.positive(key: String) = optInt(key).takeIf { it > 0 }
 
 /** Subsonic/OpenSubsonic API implementation used by Navidrome; network calls are worker-thread only. */
 class NavidromeClient(private val settings: NavidromeSettings) {
@@ -95,12 +125,7 @@ class NavidromeClient(private val settings: NavidromeSettings) {
                 for (song in arrayOrOne(detail, "song")) {
                     val id = song.optString("id")
                     if (id.isBlank()) continue
-                    val title = song.optString("title", "Unknown")
-                    val artist = song.optString("artist", detail.optString("artist", "Unknown"))
-                    val albumName = song.optString("album", detail.optString("name", "Unknown"))
-                    tracks[id] = RemoteSong(id, title, artist, albumName,
-                        song.optLong("duration", 0).coerceIn(0, Int.MAX_VALUE.toLong()) * 1000L,
-                        song.optString("suffix", "bin"))
+                    tracks[id] = remoteSong(song, detail, album)
                     if (tracks.size >= 10000) break
                 }
                 if (tracks.size >= 10000) break
@@ -128,16 +153,41 @@ class NavidromeClient(private val settings: NavidromeSettings) {
                 order += songId // Repeat occurrences and Navidrome order are intentionally retained.
                 songs[songId] = remoteSong(entry)
             }
-            result += RemotePlaylist(id, detail.optString("name", summary.optString("name", "Playlist")), order)
+            result += RemotePlaylist(id, detail.optString("name", summary.optString("name", "Playlist")), order, detail.field("coverArt") ?: summary.field("coverArt"))
         }
         return RemoteCatalog(songs.values.toList(), result)
     }
 
-    private fun remoteSong(song: JSONObject): RemoteSong = RemoteSong(
+    private fun remoteSong(song: JSONObject, album: JSONObject? = null, summary: JSONObject? = null) = RemoteSong(
         song.optString("id"), song.optString("title", "Unknown"),
-        song.optString("artist", "Unknown"), song.optString("album", "Unknown"),
+        song.field("artist") ?: album?.field("artist") ?: "Unknown",
+        song.field("album") ?: album?.field("name") ?: "Unknown",
         song.optLong("duration", 0).coerceIn(0, Int.MAX_VALUE.toLong()) * 1000,
-        song.optString("suffix", "bin"))
+        song.optString("suffix", "bin"),
+        album?.field("coverArt") ?: summary?.field("coverArt") ?: song.field("coverArt"),
+        song.field("albumId") ?: album?.field("id"), song.field("artistId") ?: album?.field("artistId"),
+        song.field("albumArtist") ?: album?.field("artist"), song.positive("year") ?: album?.positive("year"),
+        song.field("genre") ?: album?.field("genre"), song.positive("track"), song.positive("discNumber"))
+
+    internal fun cover(id: String): ByteArray? {
+        val conn = connection("getCoverArt", mapOf("id" to id, "size" to "384"))
+        return try {
+            conn.connectTimeout = 4_000
+            conn.readTimeout = 6_000
+            if (conn.responseCode != 200 || conn.contentType?.startsWith("image/") != true) return null
+            conn.inputStream.use { input ->
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val length = input.read(buffer)
+                    if (length < 0) break
+                    if (output.size() + length > 2_000_000) return null
+                    output.write(buffer, 0, length)
+                }
+                output.toByteArray()
+            }
+        } finally { conn.disconnect() }
+    }
 
     /** The returned connection MUST be disconnected by the caller, including on cancellation/errors. */
     fun openDownload(songId: String): HttpURLConnection {

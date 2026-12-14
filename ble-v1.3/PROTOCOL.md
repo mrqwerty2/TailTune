@@ -35,3 +35,10 @@ The iPhone reports Ready after discovering the service and characteristics, subs
 Request IDs are in the range `1...0x7fffffff` and match the frame and JSON envelope. The client accepts up to 24 pending requests. A timeout or task cancellation discards unsent frames. If a write receives no acknowledgment after eight seconds, the client closes the link and recovers through its reconnect policy. A command already delivered may execute, and playback commands are never automatically replayed.
 
 Samsung ignores duplicates among the most recent 256 claimed request IDs in each GATT connection. Disconnect discards that history and queued work. Pushed events continue to use the high-bit message ID range.
+
+
+## Optional Wi-Fi metadata synchronization
+
+The BLE wire version stays at 1. A snapshot can include `device.metadataHost` as an untrusted IPv4 endpoint hint, and the current track can include `artworkID`. Older clients can ignore both fields. The user establishes Wi-Fi trust by transferring a private pairing code from Samsung. The code supplies the initial address, a TLS certificate SHA-256 pin and a random bearer token. BLE never sends that token or pin.
+
+The locally bound HTTPS server uses port 48332. Authenticated routes are limited to GET `/v1/manifest`, GET `/v1/bucket/{slot}/{sha256}`, and GET `/v1/art/{artworkID}`. The manifest lists 64 content hashes. A bucket version mismatch returns 409. iPhone verifies bucket hashes and installs an atomic catalog revision only after checking that the manifest remains current. Playlist membership is an ordered list and may include duplicate track IDs. Artwork IDs are SHA-256 hashes of Navidrome cover IDs, and artwork responses support conditional refresh by content hash. Navidrome credentials and audio downloads stay on Samsung.

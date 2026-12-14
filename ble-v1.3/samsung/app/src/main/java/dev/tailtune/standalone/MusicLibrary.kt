@@ -18,9 +18,16 @@ data class LocalSong(
     val cacheFile: File,
 ) {
     val downloaded: Boolean get() = cacheFile.isFile && cacheFile.length() > 0
-    fun json(): JSONObject = JSONObject().put("id", id).put("title", title)
+    fun json(includeArtwork: Boolean = false): JSONObject = basic().put("downloaded", downloaded).apply {
+        if (includeArtwork) put("artworkID", remote.coverArt?.let(::artworkID))
+    }
+    private fun basic(): JSONObject = JSONObject().put("id", id).put("title", title)
         .put("artist", artist).put("album", album)
-        .put("durationMs", durationMs).put("downloaded", downloaded)
+        .put("durationMs", durationMs)
+    internal fun metadata(): JSONObject = basic().put("artworkID", remote.coverArt?.let(::artworkID))
+        .put("albumID", remote.albumId).put("artistID", remote.artistId)
+        .put("albumArtist", remote.albumArtist).put("year", remote.year).put("genre", remote.genre)
+        .put("trackNumber", remote.trackNumber).put("discNumber", remote.discNumber)
 }
 
 class MusicLibrary(private val context: Context, private val cache: NavidromeCache) {
@@ -42,6 +49,8 @@ class MusicLibrary(private val context: Context, private val cache: NavidromeCac
         byId = mapped.associateBy { it.id }
         navidromePlaylists = playlists
     }
+
+    @Synchronized internal fun metadataSource() = songs to navidromePlaylists
 
     fun find(id: String): LocalSong? = byId[id]
     fun playlist(id: String): List<LocalSong> = when {

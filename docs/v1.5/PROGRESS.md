@@ -96,3 +96,13 @@ Version metadata, local integration verification, and draft PR materials are com
 
 - All 69 Swift host tests passed, including seven expiry and scheduling regressions. The complete unsigned iOS app built with xtool. Focused review added support for streamed CMS containers and corrupt out-of-range dates.
 - A signed iPhone build is needed to verify the actual profile date, notification delivery and replacement after renewal. Open TailTune once after renewing so it can read the new installed profile. See the [device acceptance checklist](TEST_MATRIX.md).
+
+
+## Issue #14 · Wi-Fi metadata and offline artwork · DONE
+
+The Navidrome adapter dropped cover IDs and additional album and artist fields, and the iPhone rendered artwork placeholders. TailTune now retains those fields on Samsung and shares an authenticated metadata catalog with the iPhone. The Now Playing screen, mini player, library, playlist details and track rows use the cached artwork.
+
+- On Samsung, open **Wi-Fi Metadata → Show pairing code**. Transfer the code privately to **Connect → Metadata & Storage** on iPhone and allow Local Network access. The iPhone stores the pairing credential in Keychain. The server binds to a private Wi-Fi or supported hotspot address, pins the Samsung TLS certificate, and requires a revocable random token. A connected BLE peer can supply a new IP hint. [Apple’s Local Network permission documentation](https://developer.apple.com/documentation/bundleresources/information-property-list/nslocalnetworkusagedescription)
+- Samsung keeps its existing offline Navidrome index and up to 64 MiB of 384-pixel artwork fetched on demand. iPhone reuses the existing track and playlist models and keeps the v1.4/v1.5 BLE playlist cache as a fallback. Wi-Fi sync downloads only changed buckets, atomically commits complete revisions and reuses staged buckets on retry. Artwork uses stable IDs, conditional refresh and a separate 64 MiB limit. Clearing artwork affects only the iPhone artwork directory.
+- All 44 Android and 76 Swift host tests passed, including eight new Android and seven new Swift tests. The Android debug APK and complete unsigned iOS app built. Focused review corrected stale metadata publication, artwork backoff, listener shutdown and request deadlines.
+- First-time artwork fetch requires Navidrome. Foreground artwork sync limits each pass. Guest Wi-Fi isolation and IPv6-only networks can prevent direct pairing and synchronization. Actual pairing, certificate negotiation, permission prompts, hotspot operation and in-place renewal persistence remain pending on hardware. See the [device acceptance checklist](TEST_MATRIX.md).

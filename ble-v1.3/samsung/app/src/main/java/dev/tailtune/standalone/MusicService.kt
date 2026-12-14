@@ -34,6 +34,7 @@ class MusicService : Service() {
     private lateinit var secrets: NavidromeSecrets
     private lateinit var library: MusicLibrary
     private lateinit var engine: PlaybackEngine
+    private lateinit var metadata: MetadataServer
     private lateinit var networkMonitor: SamsungNetworkMonitor
     // The service owns the player. GATT registration recovery stays inside the transport.
     @Volatile private var gatt: TailTuneGattServer? = null
@@ -66,6 +67,7 @@ class MusicService : Service() {
     private val batteryTick = object : Runnable {
         override fun run() {
             if (gatt != null) statePublisher.changed()
+            if (::metadata.isInitialized) metadata.refresh()
             mainHandler.postDelayed(this, 30_000)
         }
     }
@@ -83,15 +85,23 @@ class MusicService : Service() {
         secrets = NavidromeSecrets(this)
         cache = NavidromeCache(this)
         library = MusicLibrary(this, cache)
+        metadata = MetadataServer(this, library, loadCover = { id ->
+            secrets.load()?.let { NavidromeClient(it).cover(id) }
+        }, changed = statePublisher::changed)
         networkMonitor = SamsungNetworkMonitor(
-            getSystemService(ConnectivityManager::class.java), mainHandler, statePublisher::changed,
+            getSystemService(ConnectivityManager::class.java), mainHandler, {
+                statePublisher.changed()
+                metadata.refresh()
+            },
         )
         engine = PlaybackEngine(
             this, library, changed = statePublisher::changed, fetchRemote = ::fetchRemote,
             networkStatus = { networkMonitor.status },
+            metadataHost = { metadata.host },
         )
         networkMonitor.start()
         initBle()
+        metadata.refresh()
         mainHandler.postDelayed(batteryTick, 30_000)
     }
 
@@ -139,6 +149,7 @@ class MusicService : Service() {
         }
         if (alreadyRunning && intent?.action == ACTION_START) reconcileBle()
         when (intent?.action) {
+            ACTION_METADATA -> metadata.refresh()
             ACTION_SYNC -> syncNavidrome()
             ACTION_DOWNLOAD -> downloadBatch(intent.getIntExtra(EXTRA_COUNT, 25).coerceIn(1, 100), null)
             ACTION_DOWNLOAD_PLAYLIST -> downloadBatch(10000, intent.getStringExtra(EXTRA_ID))
@@ -219,8 +230,9 @@ class MusicService : Service() {
                 updateStatus("Reading Navidrome playlists...")
                 val fetched = client.fetchPlaylists()
                 val quickIndex = LinkedHashMap<String, RemoteSong>()
-                fetched.songs.forEach { quickIndex[it.id] = it }
-                cache.loadCatalog().forEach { quickIndex.putIfAbsent(it.id, it) }
+                val previous = cache.loadCatalog().associateBy { it.id }
+                fetched.songs.forEach { quickIndex[it.id] = it.withCachedMetadata(previous[it.id]) }
+                previous.values.forEach { quickIndex.putIfAbsent(it.id, it) }
                 val quickSongs = quickIndex.values.take(10000)
                 cache.saveCatalog(quickSongs, fetched.playlists)
                 library.setRemote(quickSongs, fetched.playlists)
@@ -235,7 +247,9 @@ class MusicService : Service() {
                     }
                     val completeIndex = LinkedHashMap<String, RemoteSong>()
                     fetched.songs.forEach { completeIndex[it.id] = it }
-                    albums.forEach { completeIndex.putIfAbsent(it.id, it) }
+                    albums.forEach { album ->
+                        completeIndex[album.id] = completeIndex[album.id]?.withAlbumMetadata(album) ?: album
+                    }
                     val remote = completeIndex.values.take(10000)
                     cache.saveCatalog(remote, fetched.playlists)
                     library.setRemote(remote, fetched.playlists)
@@ -364,6 +378,7 @@ class MusicService : Service() {
 
     override fun onDestroy() {
         if (::networkMonitor.isInitialized) networkMonitor.close()
+        if (::metadata.isInitialized) metadata.close()
         if (observingBluetooth) unregisterReceiver(bluetoothReceiver)
         val transport = gatt
         gatt = null
@@ -382,6 +397,7 @@ class MusicService : Service() {
         const val ACTION_BOOT = "dev.tailtune.standalone.BOOT"
         const val ACTION_START = "dev.tailtune.standalone.START"
         const val ACTION_STOP = "dev.tailtune.standalone.STOP"
+        const val ACTION_METADATA = "dev.tailtune.standalone.METADATA"
         const val ACTION_SYNC = "dev.tailtune.standalone.SYNC_NAVIDROME"
         const val ACTION_DOWNLOAD = "dev.tailtune.standalone.DOWNLOAD_NAVIDROME"
         const val ACTION_DOWNLOAD_PLAYLIST = "dev.tailtune.standalone.DOWNLOAD_PLAYLIST"

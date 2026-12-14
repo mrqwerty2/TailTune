@@ -10,6 +10,13 @@
 	<string>6</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Connect to the TailTune player on your Samsung phone to control music over Bluetooth.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Sync your music metadata and artwork from your paired Samsung over your local network.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
