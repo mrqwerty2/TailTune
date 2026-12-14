@@ -88,3 +88,11 @@ Version metadata, local integration verification, and draft PR materials are com
 - All 27 Android unit tests and 62 Swift host tests passed. Android produced a verified debug APK with package `dev.tailtune.standalone`, version 1.5.0 and version code 6. Swift tests ran in external scratch directories. `xtool dev build` produced the full unsigned arm64 iPhone app with bundle ID `dev.mahimn.tailtuneble`, version 1.5.0 and build 6.
 - The v1.4 cache compatibility test passed. Navidrome client, cache, library and credential source files match the v1.4 base. Offline queue and audio-focus host tests passed. End-to-end verification of all three remains part of device acceptance.
 - The previous macOS Swift workflow failed on a one-nanosecond assertion that could round to the same Darwin clock tick. The revised test checks one millisecond before the deadline and at the exact deadline. See the [acceptance checklist](TEST_MATRIX.md) and [draft release notes](../releases/v1.5.0.md).
+
+
+## Issue #13 · iOS signing expiry reminders · DONE
+
+**Connect → Signing & Renewal** shows the date in the installed provisioning profile, the remaining time and iOS notification permission. Reminders are opt-in. TailTune schedules the remaining 48-hour, 24-hour and 6-hour alerts locally, reconciles them on launch and foreground activation, and removes reminders belonging to a superseded profile. Missing or unsupported profiles display an unknown date. Copy renewal command supplies `xtool dev`.
+
+- All 69 Swift host tests passed, including seven expiry and scheduling regressions. The complete unsigned iOS app built with xtool. Focused review added support for streamed CMS containers and corrupt out-of-range dates.
+- A signed iPhone build is needed to verify the actual profile date, notification delivery and replacement after renewal. Open TailTune once after renewing so it can read the new installed profile. See the [device acceptance checklist](TEST_MATRIX.md).

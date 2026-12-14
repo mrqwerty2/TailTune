@@ -78,6 +78,8 @@ struct ConnectionView: View {
         NavigationLink("Diagnostics") { DiagnosticsView() }
       }
 
+      SigningRenewalSection()
+
       Section("How it works") {
         Text(
           "The iPhone is the BLE central. Your Samsung advertises the TailTune service and remains the actual music player. Audio never streams through Bluetooth; only control, library, queue and playback-state data do."

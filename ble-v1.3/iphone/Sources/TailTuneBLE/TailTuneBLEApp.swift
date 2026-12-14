@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct TailTuneBLEApp: App {
   @StateObject private var model = AppModel()
+  private let renewal = SigningRenewal.shared
   @Environment(\.scenePhase) private var scenePhase
 
   var body: some Scene {
@@ -10,7 +11,10 @@ struct TailTuneBLEApp: App {
       RootView()
         .environmentObject(model)
         .onChange(of: scenePhase, initial: true) { _, phase in
-          if phase == .active { model.setForeground(true) }
+          if phase == .active {
+            model.setForeground(true)
+            renewal.refresh()
+          }
           if phase == .background { model.setForeground(false) }
         }
         .alert(
