@@ -148,7 +148,11 @@ class MusicService : Service() {
         if (alreadyRunning && intent?.action == ACTION_START) reconcileBle()
         when (intent?.action) {
             ACTION_METADATA -> metadata.refresh()
-            ACTION_METADATA_ARM -> metadata.openPairingWindow()
+            ACTION_METADATA_ARM -> {
+                @Suppress("DEPRECATION")
+                val receiver = intent.getParcelableExtra<android.os.ResultReceiver>(EXTRA_PAIRING_RESULT)
+                receiver?.send(metadata.openPairingWindow(), null)
+            }
             ACTION_METADATA_DISARM -> metadata.closePairingWindow()
             ACTION_SYNC -> syncNavidrome()
             ACTION_DOWNLOAD -> downloadBatch(intent.getIntExtra(EXTRA_COUNT, 25).coerceIn(1, 100), null)
@@ -397,6 +401,7 @@ class MusicService : Service() {
         const val ACTION_BOOT = "dev.tailtune.standalone.BOOT"
         const val ACTION_START = "dev.tailtune.standalone.START"
         const val ACTION_STOP = "dev.tailtune.standalone.STOP"
+        const val EXTRA_PAIRING_RESULT = "metadata_pairing_result"
         const val ACTION_METADATA_ARM = "dev.tailtune.standalone.METADATA_ARM"
         const val ACTION_METADATA_DISARM = "dev.tailtune.standalone.METADATA_DISARM"
         const val ACTION_METADATA = "dev.tailtune.standalone.METADATA"

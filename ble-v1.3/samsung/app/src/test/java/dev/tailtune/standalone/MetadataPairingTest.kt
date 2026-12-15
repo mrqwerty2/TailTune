@@ -24,14 +24,14 @@ class MetadataPairingTest {
         assertEquals(Result.CLOSED, window.authorize { false })
         assertTrue(window.open())
         repeat(5) { assertEquals(Result.INVALID, window.authorize { false }) }
-        assertEquals(Result.CLOSED, window.authorize { false })
+        assertEquals(Result.LOCKED, window.authorize { false })
         assertFalse(window.open())
         time = 121_000
         assertFalse(window.open())
         time = 300_000
         assertTrue(window.open())
         assertEquals(Result.ACCEPTED, window.authorize { true })
-        assertEquals(Result.CLOSED, window.authorize { false })
+        assertEquals(Result.LOCKED, window.authorize { false })
         assertFalse(window.open())
     }
 
@@ -41,6 +41,8 @@ class MetadataPairingTest {
         assertTrue(window.open())
         assertEquals(Result.CLOSED, MetadataPairingWindow { time }.authorize { true })
         time = 120_000
+        assertEquals(Result.LOCKED, window.authorize { false })
+        time = 300_000
         assertEquals(Result.CLOSED, window.authorize { false })
     }
 }

@@ -32,6 +32,7 @@ class MainActivity : Activity() {
     private val muted = Color.rgb(171, 181, 205)
     private val accent = Color.rgb(111, 215, 201)
     private lateinit var status: TextView
+    private lateinit var metadataStatus: TextView
     private lateinit var battery: TextView
     private lateinit var cacheDetail: TextView
     private lateinit var speed: TextView
@@ -56,6 +57,28 @@ class MainActivity : Activity() {
     private val poll = object : Runnable {
         override fun run() {
             val preferences = getSharedPreferences("tailtune_status", MODE_PRIVATE)
+            val pairing = MetadataPairing(this@MainActivity)
+            val listener = when (pairing.status) {
+                "listening" -> pairing.listeningAddress()?.let { "Listening on $it" } ?: "Starting"
+                "listenFailed" -> "Listener failed"
+                "noAddress" -> "No local Wi-Fi address"
+                "starting" -> "Starting"
+                else -> "Disabled"
+            }
+            val attempt = when (pairing.lastPairing) {
+                "open" -> "Window opened"
+                "closed" -> "Window closed"
+                "locked" -> "Wait before retrying"
+                "invalid" -> "PIN rejected"
+                "accepted" -> "Accepted"
+                else -> "None"
+            }
+            val authentication = when (pairing.authentication) {
+                "accepted" -> "Accepted"
+                "rejected" -> "Rejected"
+                else -> "Unchecked"
+            }
+            metadataStatus.text = "$listener\nLast pairing: $attempt\nLast authentication: $authentication"
             status.text = preferences.getString("status", "Start player, save server, then Sync Navidrome")
             val stats = cache.usage()
             cacheDetail.text = "${stats.count} saved tracks  ·  ${formatBytes(stats.bytes)} used  ·  ${formatBytes(stats.freeBytes)} free"
@@ -108,6 +131,8 @@ class MainActivity : Activity() {
 
         val metadataPairing = MetadataPairing(this)
         val metadataCard = section(root, "WI-FI METADATA", "Pair the iPhone from Connect → Metadata & Storage")
+        metadataStatus = label("Checking Wi-Fi metadata…", 13f, muted)
+        metadataCard.addView(metadataStatus)
         metadataCard.addView(button("Set Wi-Fi pairing PIN") {
             val pin = input("Four digits", true).apply {
                 inputType = android.text.InputType.TYPE_CLASS_NUMBER or
@@ -140,12 +165,23 @@ class MainActivity : Activity() {
                 startAction(MusicService.ACTION_METADATA)
                 showMetadataMessage(metadataServerMessage(metadataPairing.status))
             } else {
-                startAction(MusicService.ACTION_METADATA_ARM)
-                showMetadataCode(
-                    "Samsung connection ID",
-                    "Enter this connection ID and your PIN on the iPhone within two minutes. If pairing is locked, wait five minutes.",
-                    descriptor,
-                )
+                val receiver = object : android.os.ResultReceiver(handler) {
+                    override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                        if (isFinishing || isDestroyed) return
+                        val current = metadataPairing.descriptor()
+                        when {
+                            resultCode == MetadataServer.PAIR_LOCKED ->
+                                showMetadataMessage("Pairing is rate-limited. Wait five minutes from the last window opening.")
+                            resultCode == MetadataServer.PAIR_OPEN && current != null ->
+                                showMetadataCode("Samsung connection ID",
+                                    "The pairing window is open. Enter this connection ID and your PIN within two minutes.", current)
+                            else -> showMetadataMessage(metadataServerMessage(metadataPairing.status))
+                        }
+                    }
+                }
+                val request = Intent(this, MusicService::class.java).setAction(MusicService.ACTION_METADATA_ARM)
+                    .putExtra(MusicService.EXTRA_PAIRING_RESULT, receiver)
+                startForegroundService(request)
             }
         })
         metadataCard.addView(button("Show private pairing code") {

@@ -52,6 +52,20 @@ final class MetadataReachabilityTests: XCTestCase {
     XCTAssertEqual(different.cacheAuthority, newPin)
   }
 
+  func testTLSAndATSFailuresKeepTheirSpecificDiagnostic() {
+    let ats = MetadataConnectionIssue.tls(URLError(.appTransportSecurityRequiresSecureConnection))
+    let tls = MetadataConnectionIssue.tls(URLError(.serverCertificateUntrusted))
+    XCTAssertEqual(ats.map { MetadataConnectionIssue.label($0) }, "iOS App Transport Security rejected the connection")
+    XCTAssertEqual(tls.map { MetadataConnectionIssue.label($0) }, "TLS validation failed")
+    XCTAssertNil(MetadataConnectionIssue.tls(URLError(.timedOut)))
+    XCTAssertEqual(MetadataConnectionIssue.label(URLError(.timedOut)), "Wi-Fi request timed out")
+  }
+
+  func testDistinguishesClosedAndRateLimitedPairingWindows() {
+    XCTAssertEqual(MetadataConnectionIssue.label(MetadataConnectionIssue.pairingRejection(window: nil)), "Pairing window closed")
+    XCTAssertEqual(MetadataConnectionIssue.label(MetadataConnectionIssue.pairingRejection(window: "locked")), "Pairing is rate-limited")
+  }
+
   func testSeparatesPermissionAuthenticationAndTransportFailures() {
     XCTAssertEqual(MetadataReachability.failure(MetadataError.permissionDenied), .permissionDenied)
     XCTAssertEqual(MetadataReachability.failure(MetadataError.identityMismatch), .authenticationFailed)

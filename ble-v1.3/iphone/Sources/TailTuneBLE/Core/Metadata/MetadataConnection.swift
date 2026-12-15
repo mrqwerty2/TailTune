@@ -42,22 +42,38 @@ func metadataHash(_ data: Data) -> String {
 }
 
 private final class MetadataTrust: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+  let host: String
   let pin: String
   private let lock = NSLock()
-  private var rejected = false
-  var rejectedIdentity: Bool { lock.withLock { rejected } }
+  private var failure: MetadataError?
+  var trustFailure: MetadataError? { lock.withLock { failure } }
 
-  init(pin: String) { self.pin = pin }
+  init(host: String, pin: String) {
+    self.host = host
+    self.pin = pin
+  }
 
   func urlSession(
     _ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
     guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+          challenge.protectionSpace.host == host,
           let trust = challenge.protectionSpace.serverTrust,
           let certificate = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
           metadataHash(SecCertificateCopyData(certificate) as Data) == pin else {
-      lock.withLock { rejected = true }
+      lock.withLock { failure = .identityMismatch }
+      completionHandler(.cancelAuthenticationChallenge, nil)
+      return
+    }
+    // The out-of-band fingerprint authenticates this leaf across DHCP changes.
+    // Verify that exact self-signed certificate as the only anchor before sending credentials.
+    guard SecTrustSetPolicies(trust, SecPolicyCreateBasicX509()) == errSecSuccess,
+          SecTrustSetAnchorCertificates(trust, [certificate] as CFArray) == errSecSuccess,
+          SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+          SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
+          SecTrustEvaluateWithError(trust, nil) else {
+      lock.withLock { failure = .tlsTrustFailure }
       completionHandler(.cancelAuthenticationChallenge, nil)
       return
     }
@@ -85,7 +101,7 @@ final class MetadataConnection {
   init(host: String, pin: String, authorization: String) {
     self.host = host
     self.authorization = authorization
-    trust = MetadataTrust(pin: pin)
+    trust = MetadataTrust(host: host, pin: pin)
     let configuration = URLSessionConfiguration.ephemeral
     configuration.allowsCellularAccess = false
     configuration.timeoutIntervalForRequest = 12
@@ -112,7 +128,8 @@ final class MetadataConnection {
       (bytes, response) = try await session.bytes(for: request)
     } catch {
       try Task.checkCancellation()
-      if trust.rejectedIdentity { throw MetadataError.identityMismatch }
+      if let trustFailure = trust.trustFailure { throw trustFailure }
+      if let tlsError = MetadataConnectionIssue.tls(error) { throw tlsError }
       if await Self.localNetworkDenied(host: host) { throw MetadataError.permissionDenied }
       throw error
     }
@@ -121,7 +138,9 @@ final class MetadataConnection {
     case 304, 404: return (response.statusCode, Data())
     case 401: throw MetadataError.unauthorized
     case 409: throw MetadataError.changed
-    case 429: throw MetadataError.pairingClosed
+    case 429: throw MetadataConnectionIssue.pairingRejection(
+      window: response.value(forHTTPHeaderField: "X-TailTune-Pairing-State")
+    )
     case 200: break
     default: throw MetadataError.unavailable
     }

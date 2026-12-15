@@ -1,7 +1,8 @@
 import Foundation
 
 enum MetadataError: Error {
-  case invalidData, changed, unauthorized, unavailable, permissionDenied, identityMismatch, pairingClosed
+  case invalidData, changed, unauthorized, unavailable, permissionDenied, identityMismatch
+  case pairingClosed, pairingRateLimited, tlsTrustFailure, atsDenied
 }
 
 struct MetadataPair: Codable, Equatable, Sendable {
@@ -99,7 +100,8 @@ enum MetadataReachability: Equatable {
   static func failure(_ error: Error) -> Self {
     switch error {
     case MetadataError.permissionDenied: return .permissionDenied
-    case MetadataError.unauthorized, MetadataError.identityMismatch, MetadataError.pairingClosed:
+    case MetadataError.unauthorized, MetadataError.identityMismatch, MetadataError.pairingClosed,
+         MetadataError.pairingRateLimited, MetadataError.tlsTrustFailure, MetadataError.atsDenied:
       return .authenticationFailed
     default: return .unreachable
     }
@@ -114,6 +116,44 @@ enum MetadataReachability: Equatable {
     case .permissionDenied: return "Local Network access denied"
     case .authenticationFailed: return "Authentication failed"
     case .unreachable: return "Samsung unreachable"
+    }
+  }
+}
+
+enum MetadataConnectionIssue {
+  static func pairingRejection(window: String?) -> MetadataError {
+    window == "locked" ? .pairingRateLimited : .pairingClosed
+  }
+
+  static func tls(_ error: Error) -> MetadataError? {
+    guard let urlError = error as? URLError else { return nil }
+    switch urlError.code {
+    case .appTransportSecurityRequiresSecureConnection: return .atsDenied
+    case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+         .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid: return .tlsTrustFailure
+    default: return nil
+    }
+  }
+
+  static func label(_ error: Error) -> String {
+    switch error {
+    case MetadataError.permissionDenied: return "iOS Local Network permission denied"
+    case MetadataError.atsDenied: return "iOS App Transport Security rejected the connection"
+    case MetadataError.tlsTrustFailure: return "TLS validation failed"
+    case MetadataError.identityMismatch: return "Samsung certificate does not match the pairing"
+    case MetadataError.unauthorized: return "Samsung rejected the credential"
+    case MetadataError.pairingClosed: return "Pairing window closed"
+    case MetadataError.pairingRateLimited: return "Pairing is rate-limited"
+    case MetadataError.invalidData: return "Invalid metadata server response"
+    case MetadataError.changed: return "Metadata changed during transfer"
+    default:
+      switch (error as? URLError)?.code {
+      case .timedOut: return "Wi-Fi request timed out"
+      case .cannotConnectToHost: return "TCP connection failed"
+      case .notConnectedToInternet: return "No usable network path"
+      case .networkConnectionLost: return "Network connection lost"
+      default: return "Metadata server did not respond"
+      }
     }
   }
 }

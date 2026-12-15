@@ -54,14 +54,25 @@ internal class MetadataServer(
 
     init {
         pairing.endpoint = null
+        pairing.lastPairing = null
+        pairing.authentication = null
         pairing.status = if (pairing.token == null) "disabled" else "starting"
     }
 
     val status: String get() = pairing.status
 
-    fun openPairingWindow() {
-        if (pairing.hasPIN && pairing.token != null) window.open()
-        refresh()
+    fun openPairingWindow(): Int {
+        if (!pairing.hasPIN || pairing.token == null || listener?.isClosed != false) {
+            refresh()
+            return PAIR_UNAVAILABLE
+        }
+        return if (window.open()) {
+            pairing.lastPairing = "open"
+            PAIR_OPEN
+        } else {
+            pairing.lastPairing = "locked"
+            PAIR_LOCKED
+        }
     }
 
     fun closePairingWindow() = window.close()
@@ -177,15 +188,33 @@ internal class MetadataServer(
             val attempt = request.authorization?.takeIf { it.startsWith("TailTune-PIN ") }?.removePrefix("TailTune-PIN ")
             val token = pairing.token ?: return respond(socket, 401)
             return when (window.authorize { attempt != null && pairing.matches(attempt) && token == pairing.token }) {
-                MetadataPairingWindow.Result.CLOSED -> respond(socket, 429)
-                MetadataPairingWindow.Result.INVALID -> respond(socket, 401)
-                MetadataPairingWindow.Result.ACCEPTED ->
+                MetadataPairingWindow.Result.CLOSED -> {
+                    pairing.lastPairing = "closed"
+                    respond(socket, 429, pairingState = "closed")
+                }
+                MetadataPairingWindow.Result.LOCKED -> {
+                    pairing.lastPairing = "locked"
+                    respond(socket, 429, pairingState = "locked")
+                }
+                MetadataPairingWindow.Result.INVALID -> {
+                    pairing.lastPairing = "invalid"
+                    respond(socket, 401)
+                }
+                MetadataPairingWindow.Result.ACCEPTED -> {
+                    pairing.lastPairing = "accepted"
                     respond(socket, 200, token.toByteArray(Charsets.US_ASCII), "text/plain")
+                }
             }
         }
         if (request.method != "GET") return respond(socket, 400)
-        if (!MetadataHttp.authorized(pairing.token, request.authorization)) return respond(socket, 401)
-        val route = MetadataHttp.route(request.path) ?: return respond(socket, 404)
+        val route = MetadataHttp.route(request.path)
+        val authorized = MetadataHttp.authorized(pairing.token, request.authorization)
+        if (!authorized) {
+            if (route == MetadataHttp.Route.Manifest && request.authorization != null) pairing.authentication = "rejected"
+            return respond(socket, 401)
+        }
+        if (route == null) return respond(socket, 404)
+        if (route == MetadataHttp.Route.Manifest) pairing.authentication = "accepted"
         val index = catalog.index()
         when (route) {
             MetadataHttp.Route.Manifest -> respond(socket, 200, index.manifest)
@@ -206,7 +235,7 @@ internal class MetadataServer(
 
     private fun respond(
         socket: SSLSocket, status: Int, bytes: ByteArray = byteArrayOf(),
-        type: String = "application/json", etag: String? = null,
+        type: String = "application/json", etag: String? = null, pairingState: String? = null,
     ) {
         val reason = when (status) {
             200 -> "OK"
@@ -219,7 +248,8 @@ internal class MetadataServer(
         }
         val headers = "HTTP/1.1 $status $reason\r\nConnection: close\r\nCache-Control: no-store\r\n" +
             "Content-Type: $type\r\nContent-Length: ${bytes.size}\r\n" +
-            (etag?.let { "ETag: $it\r\n" } ?: "") + "\r\n"
+            (etag?.let { "ETag: $it\r\n" } ?: "") +
+            (pairingState?.let { "X-TailTune-Pairing-State: $it\r\n" } ?: "") + "\r\n"
         socket.outputStream.buffered().apply {
             write(headers.toByteArray(Charsets.US_ASCII))
             write(bytes)
@@ -280,5 +310,10 @@ internal class MetadataServer(
         }
         val tls = SSLContext.getInstance("TLS").apply { init(arrayOf(keys), null, null) }
         return tls to sha256(chain.first().encoded)
+    }
+    companion object {
+        const val PAIR_UNAVAILABLE = 0
+        const val PAIR_OPEN = 1
+        const val PAIR_LOCKED = 2
     }
 }

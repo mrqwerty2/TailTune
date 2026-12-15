@@ -9,6 +9,7 @@ struct MetadataStorageSection: View {
   @State private var pin = ""
   @State private var pairing = false
   @State private var clearing = false
+  @State private var showDiagnostics = false
 
   var body: some View {
     Section("Metadata & Storage") {
@@ -16,7 +17,14 @@ struct MetadataStorageSection: View {
       Toggle("Automatic Wi-Fi metadata sync", isOn: Binding(
         get: { metadata.automatic }, set: metadata.setAutomatic))
       Button("Retry Connection") { metadata.retryConnection() }
-        .disabled(!metadata.paired || metadata.progress != nil)
+      DisclosureGroup("Wi-Fi Diagnostics", isExpanded: $showDiagnostics) {
+        LabeledContent("Metadata server", value: metadata.serverStatus)
+        LabeledContent("Samsung endpoint", value: metadata.diagnosticAddress ?? "Unknown")
+        LabeledContent("Endpoint discovery", value: metadata.discoveryStatus)
+        LabeledContent("Last reachability error", value: metadata.lastReachabilityError ?? "None")
+        LabeledContent("Last pairing error", value: metadata.lastPairingError ?? "None")
+        LabeledContent("Authentication", value: metadata.authenticationStatus)
+      }
       if metadata.reachability == .permissionDenied,
          let settings = URL(string: UIApplication.openSettingsURLString) {
         Button("Open iPhone Settings") { openURL(settings) }

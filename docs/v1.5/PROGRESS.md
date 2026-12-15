@@ -126,3 +126,12 @@ The old iPhone label showed “Reachability unverified” whenever a pairing and
 - Android TLS uses a new dedicated local certificate with the raw key authorizations required by Android’s TLS stack. Existing installations may need to pair once with the new identity. Re-pairing with the same bearer credential retains the artwork namespace. Application signing is unchanged. [Android Keystore TLS key requirements](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder#setDigests(java.lang.String...))
 - All 47 Android and 81 Swift host tests passed. The debug APK and complete unsigned iPhone app built.
 - Physical checks remain for Android 11 TLS, Local Network prompts, real DHCP rebinding, and restart persistence. IP rediscovery uses BLE when Samsung changes addresses. [Apple Local Network privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
+
+
+## Issue #14 · Galaxy M30s device diagnosis
+
+Read-only USB ADB verified the Android 11 metadata foreground service and private Wi-Fi listener on port 48332. From a separate LAN peer, TLS 1.2 and 1.3 negotiated, the pinned certificate matched, unauthenticated metadata returned HTTP 401, and the active bearer credential returned HTTP 200. The installed iPhone app logged a TLS trust failure. An observed “Samsung did not respond in time” alert came from the BLE request path. The current iOS Local Network declaration is present, but the phone’s privacy switch and live BLE endpoint delivery were not independently verified.
+
+The PIN verifier is stored. The installed Android server returned HTTP 429 even when the pairing dialog was reported open, before checking the PIN. The new Samsung UI shows a connection ID only after the service acknowledges an open window and distinguishes a closed window from cooldown. The iPhone now anchors trust to the exact pinned certificate for local HTTPS, with ATS exceptions scoped to the private address ranges the client accepts. Retry remains actionable and the Wi-Fi Diagnostics panel reports only endpoint and fixed status categories. [Apple ATS domain exceptions](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapptransportsecurity/nsexceptiondomains)
+
+All 47 Android and 83 Swift host tests passed. Both builds succeeded. The updated applications were not installed, and the personal PIN and end-to-end iPhone synchronization still need a live retest.

@@ -15,6 +15,12 @@ final class MetadataSync: ObservableObject {
   @Published private(set) var artworkCount = 0
   @Published private(set) var cacheBytes = 0
   @Published private(set) var artworkRevision = 0
+  @Published private(set) var lastReachabilityError: String?
+  @Published private(set) var lastPairingError: String?
+  @Published private(set) var authenticationStatus = "Unchecked"
+  @Published private(set) var serverStatus = "Unknown"
+  @Published private(set) var discoveryStatus = "Waiting for a BLE snapshot"
+  @Published private(set) var diagnosticAddress: String?
 
   private let disk: MetadataDisk
   private let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
@@ -25,6 +31,7 @@ final class MetadataSync: ObservableObject {
   private var libraryRefresh: Task<Void, Never>?
   private var refreshAfterCurrent = false
   private var isPairing = false
+  private var retryAfterCancel = false
   private var retry: Task<Void, Never>?
   private var retryCount = 0
   private var connection: MetadataConnection?
@@ -34,7 +41,11 @@ final class MetadataSync: ObservableObject {
     let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     disk = MetadataDisk(root: base.appendingPathComponent("TailTune/metadata-v1", isDirectory: true))
     paired = pair != nil
-    if paired { reachability = .noWiFi }
+    if paired {
+      reachability = .noWiFi
+      authenticationStatus = "Saved credential, unchecked"
+      updateDiagnosticEndpoint()
+    }
     monitor.pathUpdateHandler = { [weak self] path in
       let available = path.status == .satisfied
       Task { @MainActor in self?.wifiChanged(available) }
@@ -56,6 +67,7 @@ final class MetadataSync: ObservableObject {
       libraryRefresh?.cancel()
       retry?.cancel()
       refreshAfterCurrent = false
+      retryAfterCancel = false
       cancelSync()
     }
   }
@@ -85,6 +97,7 @@ final class MetadataSync: ObservableObject {
       session: session, host: device?.metadataHost, port: device?.metadataPort,
       status: device?.metadataServerStatus
     ) else { return }
+    updateDiagnosticEndpoint()
     recheck()
     if previous != endpoint.host && refreshAfterCurrent && paired && !isPairing { cancelSync() }
   }
@@ -107,9 +120,47 @@ final class MetadataSync: ObservableObject {
   }
 
   func retryConnection() {
+    guard pair != nil else {
+      notice = "Pair Samsung for Wi-Fi first. Get the connection ID from an open PIN pairing window on Samsung."
+      return
+    }
+    guard !isPairing else {
+      notice = "Pairing is in progress. Wait for its result before retrying."
+      return
+    }
     retry?.cancel()
     retryCount = 0
-    startSync(manual: false)
+    if task != nil {
+      retryAfterCancel = true
+      notice = "Restarting the connection check…"
+      cancelSync()
+    } else {
+      startSync(manual: false)
+    }
+  }
+
+  private func updateDiagnosticEndpoint() {
+    switch endpoint.serverStatus {
+    case "listening": serverStatus = "Listening (reported over BLE)"
+    case "disabled": serverStatus = "Disabled (reported over BLE)"
+    case "noAddress": serverStatus = "No local address (reported over BLE)"
+    case "listenFailed": serverStatus = "Listener failed (reported over BLE)"
+    case "starting": serverStatus = "Starting (reported over BLE)"
+    default: serverStatus = "Unknown"
+    }
+    let host = endpoint.host ?? pair?.host
+    diagnosticAddress = host.map { "\($0):\(MetadataPair.port)" }
+    if endpoint.host != nil { discoveryStatus = "Endpoint received over BLE" }
+    else if pair != nil { discoveryStatus = "Using saved Wi-Fi endpoint" }
+    else { discoveryStatus = "Waiting for a BLE snapshot or connection ID" }
+  }
+
+  private func recordAuthenticated(_ peer: MetadataPair) {
+    reachability = .connected
+    serverStatus = "Listening (verified over TLS)"
+    authenticationStatus = "Verified"
+    lastReachabilityError = nil
+    diagnosticAddress = "\(peer.host):\(MetadataPair.port)"
   }
 
   func pairWithCode(_ code: String, pin: String) {
@@ -128,6 +179,7 @@ final class MetadataSync: ObservableObject {
         return candidate
       }
     } else {
+      lastPairingError = "Invalid connection ID, private code or four-digit PIN"
       notice = "Enter Samsung’s connection ID and four-digit PIN, or its private pairing code."
     }
   }
@@ -153,7 +205,9 @@ final class MetadataSync: ObservableObject {
         pair = peer
         paired = true
         missingArtwork.removeAll()
-        reachability = .connected
+        lastPairingError = nil
+        updateDiagnosticEndpoint()
+        recordAuthenticated(peer)
         await syncAfterConnection(manifest, client: client, authority: peer.cacheAuthority, manual: true)
       } catch {
         if !Task.isCancelled { showFailure(error, pairing: true) }
@@ -169,6 +223,8 @@ final class MetadataSync: ObservableObject {
     pair = nil
     paired = false
     reachability = .pairingRequired
+    authenticationStatus = "Unchecked"
+    updateDiagnosticEndpoint()
     notice = nil
   }
 
@@ -193,7 +249,7 @@ final class MetadataSync: ObservableObject {
         let (peer, manifest, client) = try await connect(pair)
         try Task.checkCancellation()
         retryCount = 0
-        reachability = .connected
+        recordAuthenticated(peer)
         if peer.host != pair.host {
           try? MetadataKeychain.save(peer)
           self.pair = peer
@@ -216,7 +272,11 @@ final class MetadataSync: ObservableObject {
     connection = nil
     task = nil
     progress = nil
-    if refreshAfterCurrent {
+    if retryAfterCancel {
+      retryAfterCancel = false
+      refreshAfterCurrent = false
+      startSync(manual: false)
+    } else if refreshAfterCurrent {
       refreshAfterCurrent = false
       recheck()
     }
@@ -237,11 +297,24 @@ final class MetadataSync: ObservableObject {
 
   private func showFailure(_ error: Error, pairing: Bool = false) {
     reachability = .failure(error)
+    let issue = MetadataConnectionIssue.label(error)
+    if pairing { lastPairingError = issue }
+    else { lastReachabilityError = issue }
+    switch error {
+    case MetadataError.unauthorized, MetadataError.identityMismatch:
+      authenticationStatus = "Rejected"
+    default:
+      authenticationStatus = pair == nil ? "Unchecked" : "Saved credential, unchecked"
+    }
     switch error {
     case MetadataError.permissionDenied:
       notice = "Allow Local Network access for TailTune in iPhone Settings, then tap Retry Connection."
     case MetadataError.pairingClosed:
-      notice = "Open Pair with PIN on Samsung. If the window is locked, wait five minutes."
+      notice = "Open Pair with PIN on Samsung and retry while the pairing window is open."
+    case MetadataError.pairingRateLimited:
+      notice = "Wait five minutes from the last Samsung pairing window, then open a new one."
+    case MetadataError.atsDenied, MetadataError.tlsTrustFailure:
+      notice = "iOS could not validate Samsung’s HTTPS certificate. Check the Samsung connection ID and retry."
     case MetadataError.identityMismatch:
       notice = "The server could not prove its identity. Check Samsung’s current connection ID before pairing again."
     case MetadataError.unauthorized:
@@ -297,6 +370,7 @@ final class MetadataSync: ObservableObject {
     var failure: Error = MetadataError.unavailable
     for host in options {
       try Task.checkCancellation()
+      diagnosticAddress = "\(host):\(MetadataPair.port)"
       var peer = pair
       peer.host = host
       let client = MetadataConnection(pair: peer)

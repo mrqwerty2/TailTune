@@ -34,10 +34,17 @@ internal class MetadataPairingWindow(private val now: () -> Long) {
         remaining = 0
     }
 
-    enum class Result { CLOSED, INVALID, ACCEPTED }
+    enum class Result { CLOSED, LOCKED, INVALID, ACCEPTED }
+
+    @Synchronized fun state(): Result {
+        val time = now()
+        if (time < expiresAt && remaining > 0) return Result.ACCEPTED
+        return if (time < nextWindowAt) Result.LOCKED else Result.CLOSED
+    }
 
     @Synchronized fun authorize(verify: () -> Boolean): Result {
-        if (now() >= expiresAt || remaining == 0) return Result.CLOSED
+        val current = state()
+        if (current != Result.ACCEPTED) return current
         remaining--
         if (!verify()) return Result.INVALID
         close()
@@ -92,8 +99,18 @@ internal class MetadataPairing(context: Context) {
     }
 
     fun disable() {
-        settings.edit().remove("token").remove("endpoint").remove("pin-verifier").putString("status", "disabled").apply()
+        settings.edit().remove("token").remove("endpoint").remove("pin-verifier")
+            .remove("lastPairing").remove("authentication").putString("status", "disabled").apply()
     }
+
+    var lastPairing: String?
+        get() = settings.getString("lastPairing", null)
+        set(value) { settings.edit().putString("lastPairing", value).apply() }
+    var authentication: String?
+        get() = settings.getString("authentication", null)
+        set(value) { if (authentication != value) settings.edit().putString("authentication", value).apply() }
+
+    fun listeningAddress(): String? = endpoint?.substringBeforeLast(':')
 
     fun code(): String? = token?.let { secret -> endpoint?.let { "TT14.$it.$secret" } }
     fun descriptor(): String? = endpoint?.let { "TT14P.$it" }
