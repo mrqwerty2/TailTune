@@ -3,6 +3,7 @@ import Foundation
 enum MetadataError: Error {
   case invalidData, changed, unauthorized, unavailable, permissionDenied, identityMismatch
   case pairingClosed, pairingRateLimited, tlsTrustFailure, atsDenied
+  case pairingBLERequired, pairingBLEUnsupported, pairingBLEAuthentication, pairingPINNeedsReset
 }
 
 struct MetadataPair: Codable, Equatable, Sendable {
@@ -20,23 +21,16 @@ struct MetadataPair: Codable, Equatable, Sendable {
   static let port = 48332
 
   init?(host: String, pin: String, token: String) {
-    guard Self.privateHost(host), Self.hash(pin), token.utf8.count == 43,
-          token.utf8.allSatisfy({
-            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
-          }) else { return nil }
+    guard Self.privateHost(host), Self.hash(pin), Self.validSecret(token) else { return nil }
     self.host = host
     self.pin = pin
     self.token = token
   }
 
-  init?(code: String) {
-    let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard code.hasPrefix("TT14."), let dot = code.lastIndex(of: "."),
-          dot >= code.index(code.startIndex, offsetBy: 5) else { return nil }
-    let fields = code[code.index(code.startIndex, offsetBy: 5)..<dot].split(separator: ":")
-    let token = String(code[code.index(after: dot)...])
-    guard fields.count == 3, fields[1] == String(Self.port) else { return nil }
-    self.init(host: String(fields[0]), pin: String(fields[2]), token: token)
+  static func validSecret(_ token: String) -> Bool {
+    token.utf8.count == 43 && token.utf8.allSatisfy {
+      (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+    }
   }
 
   static func privateHost(_ host: String) -> Bool {
@@ -56,19 +50,25 @@ struct MetadataPair: Codable, Equatable, Sendable {
 struct MetadataPairingID {
   let host: String
   let pin: String
+  let challenge: String
 
-  init?(code: String) {
-    let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard code.hasPrefix("TT14P.") else { return nil }
-    let fields = code.dropFirst(6).split(separator: ":", omittingEmptySubsequences: false)
-    guard fields.count == 3, fields[1] == String(MetadataPair.port),
-          MetadataPair.privateHost(String(fields[0])), MetadataPair.hash(String(fields[2])) else { return nil }
-    host = String(fields[0])
-    pin = String(fields[2])
+  init(bootstrap: Data) throws {
+    guard bootstrap.count <= 160, let encoded = String(data: bootstrap, encoding: .ascii)
+    else { throw MetadataError.invalidData }
+    if encoded == "locked" { throw MetadataError.pairingRateLimited }
+    if encoded == "unavailable" { throw MetadataError.unavailable }
+    if encoded == "configure" { throw MetadataError.pairingPINNeedsReset }
+    let fields = encoded.split(separator: ":", omittingEmptySubsequences: false)
+    guard fields.count == 5, fields[0] == "1", fields[2] == String(MetadataPair.port),
+          MetadataPair.privateHost(String(fields[1])), MetadataPair.hash(String(fields[3])),
+          MetadataPair.validSecret(String(fields[4])) else { throw MetadataError.invalidData }
+    host = String(fields[1])
+    pin = String(fields[3])
+    challenge = String(fields[4])
   }
 
   static func validPIN(_ pin: String) -> Bool {
-    pin.utf8.count == 4 && pin.utf8.allSatisfy { (48...57).contains($0) }
+    (4...6).contains(pin.utf8.count) && pin.utf8.allSatisfy { (48...57).contains($0) }
   }
 }
 
@@ -142,6 +142,10 @@ enum MetadataConnectionIssue {
     case MetadataError.tlsTrustFailure: return "TLS validation failed"
     case MetadataError.identityMismatch: return "Samsung certificate does not match the pairing"
     case MetadataError.unauthorized: return "Samsung rejected the credential"
+    case MetadataError.pairingPINNeedsReset: return "Set your PIN again on Samsung to upgrade pairing"
+    case MetadataError.pairingBLERequired: return "Connect to Samsung over Bluetooth first"
+    case MetadataError.pairingBLEUnsupported: return "Update TailTune on Samsung to pair with a PIN"
+    case MetadataError.pairingBLEAuthentication: return "Authenticated Bluetooth pairing did not complete"
     case MetadataError.pairingClosed: return "Pairing window closed"
     case MetadataError.pairingRateLimited: return "Pairing is rate-limited"
     case MetadataError.invalidData: return "Invalid metadata server response"

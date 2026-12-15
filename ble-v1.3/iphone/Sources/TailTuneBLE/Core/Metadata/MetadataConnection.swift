@@ -114,7 +114,9 @@ final class MetadataConnection {
 
   func close() { session.invalidateAndCancel() }
 
-  func get(_ path: String, limit: Int, etag: String? = nil, method: String = "GET") async throws -> (Int, Data) {
+  func get(
+    _ path: String, limit: Int, etag: String? = nil, method: String = "GET", pairingHeaders: [String: String] = [:]
+  ) async throws -> (Int, Data) {
     guard MetadataPair.privateHost(host),
           let url = URL(string: "https://\(host):\(MetadataPair.port)\(path)") else {
       throw MetadataError.unavailable
@@ -123,6 +125,7 @@ final class MetadataConnection {
     request.httpMethod = method
     request.setValue(authorization, forHTTPHeaderField: "Authorization")
     if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+    for (key, value) in pairingHeaders { request.setValue(value, forHTTPHeaderField: key) }
     let (bytes, response): (URLSession.AsyncBytes, URLResponse)
     do {
       (bytes, response) = try await session.bytes(for: request)
@@ -137,6 +140,7 @@ final class MetadataConnection {
     switch response.statusCode {
     case 304, 404: return (response.statusCode, Data())
     case 401: throw MetadataError.unauthorized
+    case 403: throw MetadataError.pairingClosed
     case 409: throw MetadataError.changed
     case 429: throw MetadataConnectionIssue.pairingRejection(
       window: response.value(forHTTPHeaderField: "X-TailTune-Pairing-State")

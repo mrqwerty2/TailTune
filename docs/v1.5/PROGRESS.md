@@ -135,3 +135,12 @@ Read-only USB ADB verified the Android 11 metadata foreground service and privat
 The PIN verifier is stored. The installed Android server returned HTTP 429 even when the pairing dialog was reported open, before checking the PIN. The new Samsung UI shows a connection ID only after the service acknowledges an open window and distinguishes a closed window from cooldown. The iPhone now anchors trust to the exact pinned certificate for local HTTPS, with ATS exceptions scoped to the private address ranges the client accepts. Retry remains actionable and the Wi-Fi Diagnostics panel reports only endpoint and fixed status categories. [Apple ATS domain exceptions](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapptransportsecurity/nsexceptiondomains)
 
 All 47 Android and 83 Swift host tests passed. Both builds succeeded. The updated applications were not installed, and the personal PIN and end-to-end iPhone synchronization still need a live retest.
+
+
+## Issue #14 · PIN-only metadata pairing
+
+New Android installations generate a six-digit PIN. Samsung supports custom four- to six-digit strings and stores the PIN and Wi-Fi credential with Android Keystore-backed encryption. Existing HMAC-only PINs need to be entered again on Samsung if a new remote needs to pair. Existing TT14 credentials keep their bearer token and TLS identity. IP addresses and Wi-Fi changes leave the PIN unchanged.
+
+The iPhone reads the endpoint, certificate fingerprint and short-lived challenge over an optional authenticated BLE characteristic, then runs mutual SRP-6a authentication over pinned TLS. The PIN is never sent. The SRP identity binds the certificate and BLE challenge. Pairing rejects attempts without the BLE challenge and maintains the attempt limit. App playback and offline caches keep their existing paths. First-time system Bluetooth confirmation, Android Keystore persistence and migration still need a physical test. [Android encrypted read permissions](https://developer.android.com/reference/android/bluetooth/BluetoothGattCharacteristic#PERMISSION_READ_ENCRYPTED_MITM)
+
+All 51 Android and 86 Swift host tests passed, including the cross-platform SRP vector and wrong PIN and certificate identity regressions. The debug APK and complete unsigned iOS app built.

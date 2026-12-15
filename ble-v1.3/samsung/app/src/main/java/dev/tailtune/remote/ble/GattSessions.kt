@@ -19,6 +19,7 @@ internal class GattSessions<D> {
 
         var mtu = 23
         var subscribed = false
+        var pairingRead: ByteArray? = null
         internal val outgoing = ArrayDeque<ByteArray>()
     }
 

@@ -41,6 +41,7 @@ import org.json.JSONObject
 class TailTuneGattServer(
     context: Context,
     api: TailTuneBleApi,
+    private val metadataPairing: (() -> ByteArray)? = null,
 ) : AutoCloseable {
     private val appContext = context.applicationContext
     private val manager = appContext.getSystemService(BluetoothManager::class.java)
@@ -142,6 +143,11 @@ class TailTuneGattServer(
             BluetoothGattCharacteristic.PROPERTY_INDICATE,
             BluetoothGattCharacteristic.PERMISSION_READ,
         )
+        val pairing = BluetoothGattCharacteristic(
+            TailTuneBleConstants.METADATA_PAIRING_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED_MITM,
+        )
         val cccd = BluetoothGattDescriptor(
             TailTuneBleConstants.CCCD_UUID,
             BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
@@ -151,6 +157,7 @@ class TailTuneGattServer(
             tx.addDescriptor(cccd)
             service.addCharacteristic(rx)
             service.addCharacteristic(tx)
+            if (metadataPairing != null) service.addCharacteristic(pairing)
         }
 
         val advertiseCallback = object : AdvertiseCallback() {
@@ -203,6 +210,28 @@ class TailTuneGattServer(
             synchronized(lock) {
                 if (generation !== this) return
                 sessions.current(device.address)?.mtu = mtu.coerceIn(23, 517)
+            }
+        }
+
+        override fun onCharacteristicReadRequest(
+            device: BluetoothDevice, requestId: Int, offset: Int, characteristic: BluetoothGattCharacteristic,
+        ) {
+            synchronized(lock) {
+                if (generation !== this) return
+                val session = sessions.current(device.address) ?: return
+                // The Android GATT stack enforces the encrypted MITM read permission.
+                if (characteristic !== pairing) {
+                    server?.sendResponse(device, requestId, BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION, offset, null)
+                    return
+                }
+                if (offset == 0) session.pairingRead = metadataPairing?.invoke()
+                val value = session.pairingRead
+                if (value == null || offset !in 0..value.size) {
+                    server?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                    return
+                }
+                val end = minOf(value.size, offset + session.mtu - 1)
+                server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value.copyOfRange(offset, end))
             }
         }
 

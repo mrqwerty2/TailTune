@@ -5,9 +5,7 @@ struct MetadataStorageSection: View {
   @EnvironmentObject private var metadata: MetadataSync
   @EnvironmentObject private var model: AppModel
   @Environment(\.openURL) private var openURL
-  @State private var code = ""
   @State private var pin = ""
-  @State private var pairing = false
   @State private var clearing = false
   @State private var showDiagnostics = false
 
@@ -50,21 +48,21 @@ struct MetadataStorageSection: View {
         fromByteCount: Int64(metadata.cacheBytes), countStyle: .file))
       Button("Clear artwork cache", role: .destructive) { clearing = true }
         .disabled(metadata.artworkCount == 0 || metadata.progress != nil)
-      Button(metadata.paired ? "Replace Wi-Fi pairing" : "Pair Samsung for Wi-Fi") { pairing = true }
-        .disabled(metadata.progress != nil)
+      if !metadata.paired || metadata.reachability == .authenticationFailed {
+        SecureField("Samsung pairing PIN", text: $pin)
+          .keyboardType(.numberPad)
+          .textContentType(.oneTimeCode)
+        Button("Pair") {
+          metadata.pair(with: pin, via: model.ble)
+          pin = ""
+        }
+        .disabled(pin.isEmpty || metadata.progress != nil)
+      }
       if metadata.paired {
         Button("Forget Wi-Fi pairing", role: .destructive) { metadata.forgetPairing() }
           .disabled(metadata.progress != nil)
       }
       if let notice = metadata.notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
-    }
-    .alert("Pair Samsung for Wi-Fi", isPresented: $pairing) {
-      SecureField("Connection ID or private code", text: $code).textInputAutocapitalization(.never)
-      SecureField("PIN (with connection ID)", text: $pin).keyboardType(.numberPad)
-      Button("Pair") { metadata.pairWithCode(code, pin: pin); code = ""; pin = "" }
-      Button("Cancel", role: .cancel) { code = ""; pin = "" }
-    } message: {
-      Text("On Samsung, open Pair with PIN to get its connection ID. You can also use Samsung’s private pairing code.")
     }
     .confirmationDialog("Clear cached artwork on this iPhone?", isPresented: $clearing) {
       Button("Clear artwork", role: .destructive) { Task { await metadata.clearArtwork() } }

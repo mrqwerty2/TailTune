@@ -17,6 +17,8 @@ import java.security.Principal
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.Base64
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.SynchronousQueue
@@ -39,6 +41,8 @@ internal class MetadataServer(
     private data class Interface(val address: Inet4Address, val prefix: Int)
     private val pairing = MetadataPairing(context)
     private val window = MetadataPairingWindow(SystemClock::elapsedRealtime)
+    private val pairingLock = Any()
+    private var pairingAttempt: MetadataSrp.Attempt? = null
     private val catalog = MetadataCatalog(library)
     private val artwork = MetadataArtwork(File(context.filesDir, "metadata-artwork"), loadCover)
     private val lifecycle = Executors.newSingleThreadScheduledExecutor()
@@ -50,7 +54,8 @@ internal class MetadataServer(
     @Volatile var host: String? = null
         private set
     private var bound: Interface? = null
-    private var identity: Pair<SSLContext, String>? = null
+    private var initialized = false
+    @Volatile private var identity: Pair<SSLContext, String>? = null
 
     init {
         pairing.endpoint = null
@@ -61,21 +66,20 @@ internal class MetadataServer(
 
     val status: String get() = pairing.status
 
-    fun openPairingWindow(): Int {
-        if (!pairing.hasPIN || pairing.token == null || listener?.isClosed != false) {
-            refresh()
-            return PAIR_UNAVAILABLE
-        }
-        return if (window.open()) {
-            pairing.lastPairing = "open"
-            PAIR_OPEN
-        } else {
-            pairing.lastPairing = "locked"
-            PAIR_LOCKED
-        }
+    // Called only after Android authenticates the encrypted GATT characteristic read.
+    fun pairingBootstrap(): ByteArray {
+        val endpoint = pairing.endpoint
+        if (!pairing.hasPIN || endpoint == null || listener?.isClosed != false) return "unavailable".toByteArray()
+        if (!pairing.canVerifyPIN) return "configure".toByteArray()
+        val challenge = window.open() ?: return "locked".toByteArray()
+        pairing.lastPairing = "open"
+        return "1:$endpoint:$challenge".toByteArray(Charsets.US_ASCII)
     }
 
-    fun closePairingWindow() = window.close()
+    fun closePairingWindow() = synchronized(pairingLock) {
+        pairingAttempt = null
+        window.close()
+    }
 
     private fun publishStatus(value: String) {
         if (pairing.status == value) return
@@ -84,8 +88,7 @@ internal class MetadataServer(
     }
 
     fun refresh() {
-        if (closed || pairing.token == null && listener == null ||
-            !refreshPending.compareAndSet(false, true)) return
+        if (closed || !refreshPending.compareAndSet(false, true)) return
         runCatching { lifecycle.execute {
             refreshPending.set(false)
             if (!closed) runCatching { reconcile() }.onFailure {
@@ -96,6 +99,10 @@ internal class MetadataServer(
     }
 
     private fun reconcile() {
+        if (!initialized) {
+            pairing.initialize()
+            initialized = pairing.token != null
+        }
         val next = if (pairing.token != null) localInterface() else null
         if (next == bound && listener?.isClosed == false) return
         stopListener()
@@ -184,28 +191,7 @@ internal class MetadataServer(
         socket.startHandshake()
         val request = MetadataHttp.request(socket.inputStream.buffered(), SystemClock::elapsedRealtime)
             ?: return respond(socket, 400)
-        if (request.path == "/v1/pair" && request.method == "POST") {
-            val attempt = request.authorization?.takeIf { it.startsWith("TailTune-PIN ") }?.removePrefix("TailTune-PIN ")
-            val token = pairing.token ?: return respond(socket, 401)
-            return when (window.authorize { attempt != null && pairing.matches(attempt) && token == pairing.token }) {
-                MetadataPairingWindow.Result.CLOSED -> {
-                    pairing.lastPairing = "closed"
-                    respond(socket, 429, pairingState = "closed")
-                }
-                MetadataPairingWindow.Result.LOCKED -> {
-                    pairing.lastPairing = "locked"
-                    respond(socket, 429, pairingState = "locked")
-                }
-                MetadataPairingWindow.Result.INVALID -> {
-                    pairing.lastPairing = "invalid"
-                    respond(socket, 401)
-                }
-                MetadataPairingWindow.Result.ACCEPTED -> {
-                    pairing.lastPairing = "accepted"
-                    respond(socket, 200, token.toByteArray(Charsets.US_ASCII), "text/plain")
-                }
-            }
-        }
+        if (request.method == "POST") return servePairing(socket, request)
         if (request.method != "GET") return respond(socket, 400)
         val route = MetadataHttp.route(request.path)
         val authorized = MetadataHttp.authorized(pairing.token, request.authorization)
@@ -233,6 +219,57 @@ internal class MetadataServer(
         }
     }
 
+    private fun servePairing(socket: SSLSocket, request: MetadataHttp.Request) {
+        val (status, response) = synchronized(pairingLock) {
+            when (request.path) {
+                "/v1/pair/start" -> startPairing(request)
+                "/v1/pair/finish" -> finishPairing(request)
+                else -> 404 to null
+            }
+        }
+        respond(socket, status, response?.toString()?.toByteArray(Charsets.UTF_8) ?: byteArrayOf(),
+            pairingState = if (status == 429) "locked" else null)
+    }
+
+    private fun startPairing(request: MetadataHttp.Request): Pair<Int, JSONObject?> {
+        val challenge = request.pairingChallenge ?: return 403 to null
+        val publicKey = decode(request.pairingPublic, 256) ?: return 400 to null
+        val pin = pairing.displayedPIN() ?: return 403 to null
+        val fingerprint = identity?.second ?: return 503 to null
+        when (window.claim(challenge)) {
+            MetadataPairingWindow.Result.CLOSED -> return 403 to null
+            MetadataPairingWindow.Result.LOCKED -> return 429 to null
+            MetadataPairingWindow.Result.ACCEPTED -> Unit
+        }
+        val attempt = MetadataSrp.start(MetadataSrp.username(fingerprint, challenge), pin, publicKey)
+            ?: return 400 to null
+        pairingAttempt = attempt
+        val base64 = Base64.getEncoder()
+        return 200 to JSONObject().put("id", attempt.id)
+            .put("salt", base64.encodeToString(attempt.salt))
+            .put("publicKey", base64.encodeToString(attempt.publicKey))
+    }
+
+    private fun finishPairing(request: MetadataHttp.Request): Pair<Int, JSONObject?> {
+        if (!window.isCurrent(request.pairingChallenge)) return 403 to null
+        val attempt = pairingAttempt ?: return 403 to null
+        if (request.pairingID != attempt.id) return 403 to null
+        pairingAttempt = null
+        val proof = decode(request.pairingProof, 32)?.let(attempt::finish)
+        if (proof == null) {
+            pairing.lastPairing = "invalid"
+            return 401 to null
+        }
+        val token = pairing.token ?: return 503 to null
+        window.close()
+        pairing.lastPairing = "accepted"
+        return 200 to JSONObject().put("proof", Base64.getEncoder().encodeToString(proof)).put("token", token)
+    }
+
+    private fun decode(value: String?, size: Int): ByteArray? = value?.let {
+        runCatching { Base64.getDecoder().decode(it) }.getOrNull()?.takeIf { bytes -> bytes.size == size }
+    }
+
     private fun respond(
         socket: SSLSocket, status: Int, bytes: ByteArray = byteArrayOf(),
         type: String = "application/json", etag: String? = null, pairingState: String? = null,
@@ -242,6 +279,8 @@ internal class MetadataServer(
             304 -> "Not Modified"
             400 -> "Bad Request"
             401 -> "Unauthorized"
+            403 -> "Forbidden"
+            503 -> "Service Unavailable"
             409 -> "Conflict"
             429 -> "Too Many Requests"
             else -> "Not Found"
@@ -270,7 +309,7 @@ internal class MetadataServer(
 
     override fun close() {
         closed = true
-        window.close()
+        closePairingWindow()
         stopListener()
         lifecycle.shutdownNow()
         workers.shutdownNow()
@@ -310,10 +349,5 @@ internal class MetadataServer(
         }
         val tls = SSLContext.getInstance("TLS").apply { init(arrayOf(keys), null, null) }
         return tls to sha256(chain.first().encoded)
-    }
-    companion object {
-        const val PAIR_UNAVAILABLE = 0
-        const val PAIR_OPEN = 1
-        const val PAIR_LOCKED = 2
     }
 }

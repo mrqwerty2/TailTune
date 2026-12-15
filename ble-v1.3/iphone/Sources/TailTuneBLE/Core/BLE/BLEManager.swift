@@ -93,6 +93,14 @@ final class BLEManager: NSObject, ObservableObject {
   private var initialization: BLEInitialization?
   private var rxCharacteristic: CBCharacteristic?
   private var txCharacteristic: CBCharacteristic?
+  private var pairingCharacteristic: CBCharacteristic?
+  private struct PairingRead {
+    let id: UUID
+    let continuation: CheckedContinuation<Data, Error>
+    let timeout: DispatchWorkItem
+  }
+  private var pairingRead: PairingRead?
+  private var awaitingPairingCallback = false
   private let assembler = TailTuneMessageAssembler()
 
   private static let pendingRequestLimit = 24
@@ -558,10 +566,44 @@ final class BLEManager: NSObject, ObservableObject {
     connectionState = state
   }
 
+  func readMetadataPairingBootstrap() async throws -> Data {
+    try Task.checkCancellation()
+    guard connectionState.isReady, let peripheral else { throw MetadataError.pairingBLERequired }
+    guard let characteristic = pairingCharacteristic else { throw MetadataError.pairingBLEUnsupported }
+    guard !awaitingPairingCallback else { throw MetadataError.pairingBLEAuthentication }
+    let id = UUID()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
+        let timeout = DispatchWorkItem { [weak self] in
+          self?.finishPairingRead(id, result: .failure(MetadataError.pairingBLEAuthentication))
+        }
+        pairingRead = PairingRead(id: id, continuation: continuation, timeout: timeout)
+        awaitingPairingCallback = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
+        peripheral.readValue(for: characteristic)
+      }
+    } onCancel: { [weak self] in
+      Task { @MainActor in self?.finishPairingRead(id, result: .failure(CancellationError())) }
+    }
+  }
+
+  private func finishPairingRead(_ id: UUID, result: Result<Data, Error>) {
+    guard let request = pairingRead, request.id == id else { return }
+    pairingRead = nil
+    request.timeout.cancel()
+    request.continuation.resume(with: result)
+  }
+
   private func clearTransport(error: BLEError) {
     discoveredService = nil
     rxCharacteristic = nil
     txCharacteristic = nil
+    pairingCharacteristic = nil
+    awaitingPairingCallback = false
+    if let request = pairingRead {
+      finishPairingRead(request.id, result: .failure(MetadataError.pairingBLERequired))
+    }
     assembler.reset()
     writeWatchdog?.cancel()
     writeWatchdog = nil
@@ -720,7 +762,8 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
       return
     }
     discoveredService = service
-    peripheral.discoverCharacteristics([TailTuneBLEUUID.rx, TailTuneBLEUUID.tx], for: service)
+    // The pairing characteristic is optional on older Samsung builds.
+    peripheral.discoverCharacteristics(nil, for: service)
   }
 
   func peripheral(
@@ -741,6 +784,9 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
     else { return }
     rxCharacteristic = rx
     txCharacteristic = tx
+    pairingCharacteristic = service.characteristics?.first {
+      $0.uuid == TailTuneBLEUUID.metadataPairing && $0.properties.contains(.read)
+    }
     if tx.isNotifying {
       beginProtocolInitialization(peripheral)
     } else {
@@ -778,8 +824,19 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
   func peripheral(
     _ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?
   ) {
-    guard peripheral === self.peripheral, peripheral.state == .connected,
-      characteristic === txCharacteristic else { return }
+    guard peripheral === self.peripheral, peripheral.state == .connected else { return }
+    if characteristic === pairingCharacteristic, awaitingPairingCallback {
+      awaitingPairingCallback = false
+      if let request = pairingRead {
+        if error == nil, let data = characteristic.value {
+          finishPairingRead(request.id, result: .success(data))
+        } else {
+          finishPairingRead(request.id, result: .failure(MetadataError.pairingBLEAuthentication))
+        }
+      }
+      return
+    }
+    guard characteristic === txCharacteristic else { return }
     if error != nil {
       recordFailure(.receiveFailed)
       return

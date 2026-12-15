@@ -22,13 +22,11 @@ final class MetadataCacheTests: XCTestCase {
 
   func testPairingOnlyAcceptsPrivateScopedEndpointsAndFullSecrets() {
     let token = String(repeating: "t", count: 43)
-    XCTAssertEqual(MetadataPair(code: "TT14.192.168.43.1:48332:\(pin).\(token)")?.host, "192.168.43.1")
+    XCTAssertEqual(MetadataPair(host: "192.168.43.1", pin: pin, token: token)?.host, "192.168.43.1")
     for host in ["8.8.8.8", "172.32.0.1", "localhost", "192.168.43.01", "10.0.0.1@10.0.0.2"] {
-      XCTAssertNil(MetadataPair(code: "TT14.\(host):48332:\(pin).\(token)"))
+      XCTAssertNil(MetadataPair(host: host, pin: pin, token: token))
     }
-    XCTAssertNil(MetadataPair(code: "TT14."))
-    XCTAssertNil(MetadataPair(code: "TT14.10.0.0.2:443:\(pin).\(token)"))
-    XCTAssertNil(MetadataPair(code: "TT14.10.0.0.2:48332:\(pin).short"))
+    XCTAssertNil(MetadataPair(host: "10.0.0.2", pin: pin, token: "short"))
   }
 
   func testRestoresOfflinePlaylistOrderDuplicateTracksAndSearch() async throws {

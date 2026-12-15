@@ -134,21 +134,20 @@ class MainActivity : Activity() {
         metadataStatus = label("Checking Wi-Fi metadata…", 13f, muted)
         metadataCard.addView(metadataStatus)
         metadataCard.addView(button("Set Wi-Fi pairing PIN") {
-            val pin = input("Four digits", true).apply {
+            val pin = input("Four to six digits", true).apply {
                 inputType = android.text.InputType.TYPE_CLASS_NUMBER or
                     android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                filters = arrayOf(android.text.InputFilter.LengthFilter(4))
+                filters = arrayOf(android.text.InputFilter.LengthFilter(6))
             }
             val dialog = AlertDialog.Builder(this).setTitle("Set pairing PIN").setView(pin)
                 .setPositiveButton("Save", null).setNegativeButton("Cancel", null).create()
             dialog.setOnShowListener {
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                     if (!isMetadataPIN(pin.text.toString())) {
-                        pin.error = "Enter exactly four digits"
+                        pin.error = "Enter four to six digits"
                     } else if (!metadataPairing.configure(pin.text.toString())) {
                         pin.error = "Could not securely save the PIN"
                     } else {
-                        metadataPairing.ensureToken()
                         startAction(MusicService.ACTION_METADATA_DISARM)
                         startAction(MusicService.ACTION_METADATA)
                         dialog.dismiss()
@@ -157,50 +156,35 @@ class MainActivity : Activity() {
             }
             dialog.show()
         })
-        metadataCard.addView(button("Pair with PIN") {
-            val descriptor = metadataPairing.descriptor()
-            if (!metadataPairing.hasPIN) {
-                showMetadataMessage("Set a Wi-Fi pairing PIN first.")
-            } else if (descriptor == null) {
-                startAction(MusicService.ACTION_METADATA)
-                showMetadataMessage(metadataServerMessage(metadataPairing.status))
+        metadataCard.addView(button("Show Wi-Fi pairing PIN") {
+            metadataPairing.initialize()
+            val pin = metadataPairing.displayedPIN()
+            if (pin == null) {
+                showMetadataMessage("Set your existing PIN again, or generate a new one. Saved remotes remain paired.")
             } else {
-                val receiver = object : android.os.ResultReceiver(handler) {
-                    override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
-                        if (isFinishing || isDestroyed) return
-                        val current = metadataPairing.descriptor()
-                        when {
-                            resultCode == MetadataServer.PAIR_LOCKED ->
-                                showMetadataMessage("Pairing is rate-limited. Wait five minutes from the last window opening.")
-                            resultCode == MetadataServer.PAIR_OPEN && current != null ->
-                                showMetadataCode("Samsung connection ID",
-                                    "The pairing window is open. Enter this connection ID and your PIN within two minutes.", current)
-                            else -> showMetadataMessage(metadataServerMessage(metadataPairing.status))
-                        }
-                    }
-                }
-                val request = Intent(this, MusicService::class.java).setAction(MusicService.ACTION_METADATA_ARM)
-                    .putExtra(MusicService.EXTRA_PAIRING_RESULT, receiver)
-                startForegroundService(request)
+                val dialog = AlertDialog.Builder(this).setTitle("Wi-Fi pairing PIN")
+                    .setMessage("$pin\n\nEnter this PIN on the connected iPhone.")
+                    .setPositiveButton("Done", null).create()
+                dialog.show()
             }
+            startAction(MusicService.ACTION_METADATA)
         })
-        metadataCard.addView(button("Show private pairing code") {
-            val code = metadataPairing.code()
-            if (code == null) {
-                metadataPairing.ensureToken()
-                startAction(MusicService.ACTION_METADATA)
-                showMetadataMessage(metadataServerMessage(metadataPairing.status))
-            } else {
-                showMetadataCode("Private pairing code", "Transfer this code privately to your iPhone.", code)
-            }
+        metadataCard.addView(button("Generate a new Wi-Fi PIN") {
+            AlertDialog.Builder(this).setTitle("Generate a new PIN?")
+                .setMessage("Already paired remotes can keep using their saved credentials.")
+                .setPositiveButton("Generate") { _, _ ->
+                    if (metadataPairing.configure(newMetadataPIN())) startAction(MusicService.ACTION_METADATA_DISARM)
+                    else showMetadataMessage("Could not save a new PIN.")
+                }.setNegativeButton("Cancel", null).show()
         })
-        metadataCard.addView(button("Reset Wi-Fi pairing") {
-            AlertDialog.Builder(this).setTitle("Reset Wi-Fi pairing?")
-                .setMessage("This revokes existing Wi-Fi credentials and removes the configured PIN.")
-                .setPositiveButton("Reset") { _, _ ->
-                    metadataPairing.disable()
-                    startAction(MusicService.ACTION_METADATA_DISARM)
-                    startAction(MusicService.ACTION_METADATA)
+        metadataCard.addView(button("Revoke trusted Wi-Fi remotes") {
+            AlertDialog.Builder(this).setTitle("Revoke trusted Wi-Fi remotes?")
+                .setMessage("Remotes will need the PIN to pair again.")
+                .setPositiveButton("Revoke") { _, _ ->
+                    if (metadataPairing.revokeTrustedDevices()) {
+                        startAction(MusicService.ACTION_METADATA_DISARM)
+                        startAction(MusicService.ACTION_METADATA)
+                    } else showMetadataMessage("Could not revoke paired remotes.")
                 }.setNegativeButton("Cancel", null).show()
         })
 
@@ -299,25 +283,8 @@ class MainActivity : Activity() {
         if (password) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) }
     }
-    private fun metadataServerMessage(status: String): String = when (status) {
-        "noAddress" -> "Connect Samsung to local Wi-Fi or enable a hotspot, then try again."
-        "listenFailed" -> "TailTune could not open its Wi-Fi server on port ${MetadataHttp.PORT}. Retry after checking the network."
-        else -> "TailTune is starting the Wi-Fi server. Try again in a few seconds."
-    }
-
     private fun showMetadataMessage(message: String) {
         AlertDialog.Builder(this).setMessage(message).setPositiveButton("OK", null).show()
-    }
-
-    private fun showMetadataCode(title: String, instructions: String, code: String) {
-        AlertDialog.Builder(this).setTitle(title).setMessage("$instructions\n\n$code")
-            .setPositiveButton("Copy") { _, _ ->
-                val clip = android.content.ClipData.newPlainText("TailTune Wi-Fi pairing", code)
-                clip.description.extras = android.os.PersistableBundle().apply {
-                    putBoolean("android.content.extra.IS_SENSITIVE", true)
-                }
-                getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(clip)
-            }.setNegativeButton("Close", null).show()
     }
 
     private fun button(text: String, kind: Int = 0, action: () -> Unit): Button = Button(this).apply {

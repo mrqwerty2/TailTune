@@ -121,7 +121,7 @@ final class MetadataSync: ObservableObject {
 
   func retryConnection() {
     guard pair != nil else {
-      notice = "Pair Samsung for Wi-Fi first. Get the connection ID from an open PIN pairing window on Samsung."
+      notice = "Pair Samsung for Wi-Fi first using its PIN."
       return
     }
     guard !isPairing else {
@@ -152,7 +152,7 @@ final class MetadataSync: ObservableObject {
     diagnosticAddress = host.map { "\($0):\(MetadataPair.port)" }
     if endpoint.host != nil { discoveryStatus = "Endpoint received over BLE" }
     else if pair != nil { discoveryStatus = "Using saved Wi-Fi endpoint" }
-    else { discoveryStatus = "Waiting for a BLE snapshot or connection ID" }
+    else { discoveryStatus = "Waiting for a BLE snapshot" }
   }
 
   private func recordAuthenticated(_ peer: MetadataPair) {
@@ -163,31 +163,36 @@ final class MetadataSync: ObservableObject {
     diagnosticAddress = "\(peer.host):\(MetadataPair.port)"
   }
 
-  func pairWithCode(_ code: String, pin: String) {
+  func pair(with pin: String, via ble: BLEManager) {
     guard task == nil else { return }
-    if let candidate = MetadataPair(code: code) {
-      beginPairing { candidate }
-    } else if let identity = MetadataPairingID(code: code), MetadataPairingID.validPIN(pin) {
-      beginPairing {
-        let client = MetadataConnection(host: identity.host, pin: identity.pin, authorization: "TailTune-PIN \(pin)")
-        self.connection = client
-        defer { client.close() }
-        let (status, response) = try await client.get("/v1/pair", limit: 64, method: "POST")
-        guard status == 200, let token = String(data: response, encoding: .ascii),
-              let candidate = MetadataPair(host: identity.host, pin: identity.pin, token: token)
-        else { throw MetadataError.invalidData }
-        return candidate
-      }
-    } else {
-      lastPairingError = "Invalid connection ID, private code or four-digit PIN"
-      notice = "Enter Samsung’s connection ID and four-digit PIN, or its private pairing code."
+    guard MetadataPairingID.validPIN(pin) else {
+      lastPairingError = "Invalid PIN"
+      notice = "Enter the four- to six-digit PIN shown on Samsung."
+      return
+    }
+    beginPairing {
+      let identity = try MetadataPairingID(bootstrap: await ble.readMetadataPairingBootstrap())
+      try Task.checkCancellation()
+      let client = MetadataConnection(host: identity.host, pin: identity.pin, authorization: "")
+      self.connection = client
+      defer { client.close() }
+      let exchange = MetadataPINExchange(identity: identity)
+      let base = ["X-TailTune-Pairing-Challenge": identity.challenge]
+      let (start, challenge) = try await client.get("/v1/pair/start", limit: 2048, method: "POST",
+                                                  pairingHeaders: base.merging(exchange.startHeaders) { _, new in new })
+      guard start == 200 else { throw MetadataError.invalidData }
+      let proof = try exchange.answer(challenge, pin: pin)
+      let (finish, result) = try await client.get("/v1/pair/finish", limit: 512, method: "POST",
+                                               pairingHeaders: base.merging(proof.headers) { _, new in new })
+      guard finish == 200 else { throw MetadataError.invalidData }
+      return try proof.verifiedPair(result, identity: identity)
     }
   }
 
   private func beginPairing(_ getCandidate: @escaping () async throws -> MetadataPair) {
     isPairing = true
     reachability = .checking
-    progress = "Verifying pairing…"
+    progress = "Pairing with Samsung…"
     notice = nil
     task = Task {
       defer {
@@ -196,19 +201,33 @@ final class MetadataSync: ObservableObject {
         finishCheck()
       }
       do {
-        let candidate = try await getCandidate()
-        let (verified, manifest, client) = try await connect(candidate)
+        var candidate = try await getCandidate()
         try Task.checkCancellation()
-        var peer = verified
-        peer.preserveCache(from: pair)
-        try MetadataKeychain.save(peer)
-        pair = peer
+        candidate.preserveCache(from: pair)
+        // The authenticated PIN exchange has already finished. Persist its credential
+        // independently of a later catalog request being interrupted.
+        try MetadataKeychain.save(candidate)
+        pair = candidate
         paired = true
         missingArtwork.removeAll()
         lastPairingError = nil
+        authenticationStatus = "Saved credential, unchecked"
         updateDiagnosticEndpoint()
-        recordAuthenticated(peer)
-        await syncAfterConnection(manifest, client: client, authority: peer.cacheAuthority, manual: true)
+        do {
+          let (peer, manifest, client) = try await connect(candidate)
+          try Task.checkCancellation()
+          if peer.host != candidate.host {
+            try? MetadataKeychain.save(peer)
+            pair = peer
+          }
+          recordAuthenticated(peer)
+          await syncAfterConnection(manifest, client: client, authority: peer.cacheAuthority, manual: true)
+        } catch {
+          if !Task.isCancelled {
+            showFailure(error)
+            if reachability == .unreachable { scheduleRetry() }
+          }
+        }
       } catch {
         if !Task.isCancelled { showFailure(error, pairing: true) }
       }
@@ -309,16 +328,20 @@ final class MetadataSync: ObservableObject {
     switch error {
     case MetadataError.permissionDenied:
       notice = "Allow Local Network access for TailTune in iPhone Settings, then tap Retry Connection."
+    case MetadataError.pairingBLERequired, MetadataError.pairingBLEUnsupported, MetadataError.pairingPINNeedsReset:
+      notice = issue
+    case MetadataError.pairingBLEAuthentication:
+      notice = "Complete the system Bluetooth pairing prompt on both phones, then retry."
     case MetadataError.pairingClosed:
-      notice = "Open Pair with PIN on Samsung and retry while the pairing window is open."
+      notice = "The secure pairing session expired. Tap Pair again."
     case MetadataError.pairingRateLimited:
-      notice = "Wait five minutes from the last Samsung pairing window, then open a new one."
+      notice = "Wait five minutes before trying the PIN again."
     case MetadataError.atsDenied, MetadataError.tlsTrustFailure:
-      notice = "iOS could not validate Samsung’s HTTPS certificate. Check the Samsung connection ID and retry."
+      notice = "iOS could not validate Samsung’s HTTPS certificate. Reconnect to Samsung over Bluetooth and retry."
     case MetadataError.identityMismatch:
-      notice = "The server could not prove its identity. Check Samsung’s current connection ID before pairing again."
+      notice = "The server could not prove its identity. Reconnect to your Samsung over Bluetooth before pairing again."
     case MetadataError.unauthorized:
-      notice = pairing ? "Check the PIN or private code on Samsung and try again."
+      notice = pairing ? "Check the PIN on Samsung and try again."
         : "Samsung rejected the saved credential. Pair again from Samsung."
     default:
       if reachability == .unreachable, !hasWiFi {
