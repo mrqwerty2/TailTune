@@ -9,6 +9,10 @@ struct MetadataStorageSection: View {
   @State private var clearing = false
   @State private var showDiagnostics = false
 
+  private var pairingUnavailable: String? {
+    metadata.pairingState.unavailableReason(pin: pin, bluetooth: model.ble.metadataPairingAvailability)
+  }
+
   var body: some View {
     Section("Metadata & Storage") {
       LabeledContent("Wi-Fi synchronization", value: metadata.reachability.title)
@@ -48,15 +52,20 @@ struct MetadataStorageSection: View {
         fromByteCount: Int64(metadata.cacheBytes), countStyle: .file))
       Button("Clear artwork cache", role: .destructive) { clearing = true }
         .disabled(metadata.artworkCount == 0 || metadata.progress != nil)
-      if !metadata.paired || metadata.reachability == .authenticationFailed {
+      if metadata.pairingState.showsForm(hasCredential: metadata.paired) {
         SecureField("Samsung pairing PIN", text: $pin)
-          .keyboardType(.numberPad)
-          .textContentType(.oneTimeCode)
+          .keyboardType(.asciiCapableNumberPad)
         Button("Pair") {
           metadata.pair(with: pin, via: model.ble)
           pin = ""
         }
-        .disabled(pin.isEmpty || metadata.progress != nil)
+        .disabled(pairingUnavailable != nil)
+        if let pairingUnavailable {
+          Text(pairingUnavailable).font(.footnote).foregroundStyle(.secondary)
+        }
+      } else {
+        Button("Pair again") { metadata.requestPairingReplacement() }
+          .disabled(metadata.pairingState.isPairing)
       }
       if metadata.paired {
         Button("Forget Wi-Fi pairing", role: .destructive) { metadata.forgetPairing() }

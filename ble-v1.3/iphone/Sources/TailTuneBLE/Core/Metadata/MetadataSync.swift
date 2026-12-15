@@ -8,6 +8,7 @@ final class MetadataSync: ObservableObject {
   @Published private(set) var automatic = UserDefaults.standard.object(forKey: "automaticWiFiMetadata") as? Bool ?? true
   @Published private(set) var snapshot: MetadataSnapshot?
   @Published private(set) var paired = false
+  @Published private(set) var pairingState = MetadataPairingState()
   @Published private(set) var reachability: MetadataReachability = .pairingRequired
   @Published private(set) var hasWiFi = false
   @Published private(set) var progress: String?
@@ -30,7 +31,8 @@ final class MetadataSync: ObservableObject {
   private var task: Task<Void, Never>?
   private var libraryRefresh: Task<Void, Never>?
   private var refreshAfterCurrent = false
-  private var isPairing = false
+  private var isPairing: Bool { pairingState.isPairing }
+  private var pendingPairing: (() async throws -> MetadataPair)?
   private var retryAfterCancel = false
   private var retry: Task<Void, Never>?
   private var retryCount = 0
@@ -68,6 +70,10 @@ final class MetadataSync: ObservableObject {
       retry?.cancel()
       refreshAfterCurrent = false
       retryAfterCancel = false
+      if pendingPairing != nil {
+        pendingPairing = nil
+        pairingState.finish()
+      }
       cancelSync()
     }
   }
@@ -80,7 +86,7 @@ final class MetadataSync: ObservableObject {
 
   private func wifiChanged(_ available: Bool) {
     hasWiFi = available
-    guard paired else { return }
+    guard paired, !isPairing else { return }
     if available { recheck() }
     else {
       retry?.cancel()
@@ -159,18 +165,22 @@ final class MetadataSync: ObservableObject {
     reachability = .connected
     serverStatus = "Listening (verified over TLS)"
     authenticationStatus = "Verified"
+    pairingState.verifyRememberedCredential()
     lastReachabilityError = nil
     diagnosticAddress = "\(peer.host):\(MetadataPair.port)"
   }
 
+  func requestPairingReplacement() { pairingState.requestReplacement() }
+
   func pair(with pin: String, via ble: BLEManager) {
-    guard task == nil else { return }
-    guard MetadataPairingID.validPIN(pin) else {
-      lastPairingError = "Invalid PIN"
-      notice = "Enter the four- to six-digit PIN shown on Samsung."
+    if let reason = pairingState.unavailableReason(pin: pin, bluetooth: ble.metadataPairingAvailability) {
+      notice = reason
       return
     }
-    beginPairing {
+    retry?.cancel()
+    refreshAfterCurrent = false
+    retryAfterCancel = false
+    let getCandidate: () async throws -> MetadataPair = {
       let identity = try MetadataPairingID(bootstrap: await ble.readMetadataPairingBootstrap())
       try Task.checkCancellation()
       let client = MetadataConnection(host: identity.host, pin: identity.pin, authorization: "")
@@ -187,16 +197,23 @@ final class MetadataSync: ObservableObject {
       guard finish == 200 else { throw MetadataError.invalidData }
       return try proof.verifiedPair(result, identity: identity)
     }
+    if task != nil {
+      pendingPairing = getCandidate
+      pairingState.awaitCheck()
+      cancelSync()
+    } else {
+      beginPairing(getCandidate)
+    }
   }
 
   private func beginPairing(_ getCandidate: @escaping () async throws -> MetadataPair) {
-    isPairing = true
+    pairingState.start()
     reachability = .checking
     progress = "Pairing with Samsung…"
     notice = nil
     task = Task {
       defer {
-        isPairing = false
+        pairingState.finish()
         if Task.isCancelled && !paired { reachability = .pairingRequired }
         finishCheck()
       }
@@ -209,6 +226,7 @@ final class MetadataSync: ObservableObject {
         try MetadataKeychain.save(candidate)
         pair = candidate
         paired = true
+        pairingState.acceptCredential()
         missingArtwork.removeAll()
         lastPairingError = nil
         authenticationStatus = "Saved credential, unchecked"
@@ -241,6 +259,7 @@ final class MetadataSync: ObservableObject {
     retry?.cancel()
     pair = nil
     paired = false
+    pairingState = MetadataPairingState()
     reachability = .pairingRequired
     authenticationStatus = "Unchecked"
     updateDiagnosticEndpoint()
@@ -258,7 +277,7 @@ final class MetadataSync: ObservableObject {
   }
 
   private func startSync(manual: Bool) {
-    guard task == nil, let pair else { return }
+    guard task == nil, !isPairing, let pair else { return }
     reachability = .checking
     progress = "Connecting…"
     notice = nil
@@ -291,6 +310,11 @@ final class MetadataSync: ObservableObject {
     connection = nil
     task = nil
     progress = nil
+    if let pendingPairing {
+      self.pendingPairing = nil
+      beginPairing(pendingPairing)
+      return
+    }
     if retryAfterCancel {
       retryAfterCancel = false
       refreshAfterCurrent = false
@@ -322,6 +346,7 @@ final class MetadataSync: ObservableObject {
     switch error {
     case MetadataError.unauthorized, MetadataError.identityMismatch:
       authenticationStatus = "Rejected"
+      if !pairing, paired { pairingState.rejectCredential() }
     default:
       authenticationStatus = pair == nil ? "Unchecked" : "Saved credential, unchecked"
     }

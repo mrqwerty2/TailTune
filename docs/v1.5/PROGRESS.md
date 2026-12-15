@@ -144,3 +144,7 @@ New Android installations generate a six-digit PIN. Samsung supports custom four
 The iPhone reads the endpoint, certificate fingerprint and short-lived challenge over an optional authenticated BLE characteristic, then runs mutual SRP-6a authentication over pinned TLS. The PIN is never sent. The SRP identity binds the certificate and BLE challenge. Pairing rejects attempts without the BLE challenge and maintains the attempt limit. App playback and offline caches keep their existing paths. First-time system Bluetooth confirmation, Android Keystore persistence and migration still need a physical test. [Android encrypted read permissions](https://developer.android.com/reference/android/bluetooth/BluetoothGattCharacteristic#PERMISSION_READ_ENCRYPTED_MITM)
 
 All 51 Android and 86 Swift host tests passed, including the cross-platform SRP vector and wrong PIN and certificate identity regressions. The debug APK and complete unsigned iOS app built.
+
+### PIN form availability
+
+The Pair button used shared sync progress, and the repair form disappeared when a saved-credential check changed reachability to Checking. The PIN form now uses its own pairing state and displays the actual blocker. A valid PIN and ready Bluetooth can start pairing without a verified Wi-Fi connection. Explicit re-pairing waits for cancellation of the old check without discarding the saved credential or caches.

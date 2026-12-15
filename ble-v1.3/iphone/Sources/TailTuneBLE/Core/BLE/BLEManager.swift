@@ -100,7 +100,13 @@ final class BLEManager: NSObject, ObservableObject {
     let timeout: DispatchWorkItem
   }
   private var pairingRead: PairingRead?
-  private var awaitingPairingCallback = false
+  @Published private var awaitingPairingCallback = false
+
+  var metadataPairingAvailability: MetadataPairingState.BluetoothAvailability {
+    guard connectionState.isReady else { return .disconnected }
+    guard pairingCharacteristic != nil else { return .unsupported }
+    return awaitingPairingCallback ? .awaitingPreviousRead : .ready
+  }
   private let assembler = TailTuneMessageAssembler()
 
   private static let pendingRequestLimit = 24

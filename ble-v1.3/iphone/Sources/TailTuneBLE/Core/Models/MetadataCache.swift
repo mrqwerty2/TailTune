@@ -72,6 +72,56 @@ struct MetadataPairingID {
   }
 }
 
+struct MetadataPairingState {
+  enum BluetoothAvailability {
+    case ready, disconnected, unsupported, awaitingPreviousRead
+  }
+
+  enum Phase {
+    case idle, waitingForCheck, pairing
+  }
+
+  private(set) var phase = Phase.idle
+  private var repairRequired = false
+  private var replacementRequested = false
+
+  var isPairing: Bool { phase != .idle }
+
+  func showsForm(hasCredential: Bool) -> Bool {
+    !hasCredential || repairRequired || replacementRequested
+  }
+
+  func unavailableReason(pin: String, bluetooth: BluetoothAvailability) -> String? {
+    switch phase {
+    case .waitingForCheck: return "Stopping the previous Wi-Fi check…"
+    case .pairing: return "Pairing with Samsung…"
+    case .idle: break
+    }
+    switch bluetooth {
+    case .disconnected: return "Connect to Samsung over Bluetooth first."
+    case .unsupported: return "Update TailTune on Samsung to enable PIN pairing."
+    case .awaitingPreviousRead: return "The previous Bluetooth pairing read is still pending. Reconnect Bluetooth if it does not finish."
+    case .ready: break
+    }
+    if pin.isEmpty { return "Enter the PIN shown on Samsung." }
+    if !MetadataPairingID.validPIN(pin) { return "Enter four to six digits, including any leading zeros." }
+    return nil
+  }
+
+  mutating func requestReplacement() { replacementRequested = true }
+  mutating func rejectCredential() { repairRequired = true }
+  mutating func verifyRememberedCredential() { repairRequired = false }
+
+  mutating func awaitCheck() { phase = .waitingForCheck }
+  mutating func start() { phase = .pairing }
+  mutating func finish() { phase = .idle }
+
+  mutating func acceptCredential() {
+    repairRequired = false
+    replacementRequested = false
+  }
+}
+
 struct MetadataEndpointHint {
   private var session: UUID?
   private(set) var host: String?
