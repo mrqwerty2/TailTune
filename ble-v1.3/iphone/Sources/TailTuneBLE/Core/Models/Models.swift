@@ -50,6 +50,8 @@ struct DeviceInfo: Codable, Equatable, Sendable {
   let networkWifi: Bool?
   let networkMetered: Bool?
   let metadataHost: String?
+  let metadataPort: Int?
+  let metadataServerStatus: String?
 
   init(from decoder: Decoder) throws {
     let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -64,6 +66,8 @@ struct DeviceInfo: Codable, Equatable, Sendable {
     networkWifi = try? fields.decode(Bool.self, forKey: .networkWifi)
     networkMetered = try? fields.decode(Bool.self, forKey: .networkMetered)
     metadataHost = try? fields.decode(String.self, forKey: .metadataHost)
+    metadataPort = try? fields.decode(Int.self, forKey: .metadataPort)
+    metadataServerStatus = try? fields.decode(String.self, forKey: .metadataServerStatus)
   }
 }
 

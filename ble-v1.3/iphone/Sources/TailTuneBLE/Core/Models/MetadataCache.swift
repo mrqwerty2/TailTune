@@ -1,14 +1,32 @@
 import Foundation
 
 enum MetadataError: Error {
-  case invalidData, changed, unauthorized, unavailable
+  case invalidData, changed, unauthorized, unavailable, permissionDenied, identityMismatch, pairingClosed
 }
 
 struct MetadataPair: Codable, Equatable, Sendable {
   var host: String
   let pin: String
   let token: String
+  private var previousAuthority: String? = nil
+  var cacheAuthority: String { previousAuthority ?? pin }
+
+  mutating func preserveCache(from previous: MetadataPair?) {
+    // Only the same high-entropy bearer credential links a refreshed TLS identity to this cache.
+    if let previous, previous.token == token { previousAuthority = previous.cacheAuthority }
+  }
+
   static let port = 48332
+
+  init?(host: String, pin: String, token: String) {
+    guard Self.privateHost(host), Self.hash(pin), token.utf8.count == 43,
+          token.utf8.allSatisfy({
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+          }) else { return nil }
+    self.host = host
+    self.pin = pin
+    self.token = token
+  }
 
   init?(code: String) {
     let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -16,14 +34,8 @@ struct MetadataPair: Codable, Equatable, Sendable {
           dot >= code.index(code.startIndex, offsetBy: 5) else { return nil }
     let fields = code[code.index(code.startIndex, offsetBy: 5)..<dot].split(separator: ":")
     let token = String(code[code.index(after: dot)...])
-    guard fields.count == 3, Self.privateHost(String(fields[0])),
-          fields[1] == String(Self.port), Self.hash(String(fields[2])),
-          token.utf8.count == 43, token.utf8.allSatisfy({
-            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
-          }) else { return nil }
-    host = String(fields[0])
-    pin = String(fields[2])
-    self.token = token
+    guard fields.count == 3, fields[1] == String(Self.port) else { return nil }
+    self.init(host: String(fields[0]), pin: String(fields[2]), token: token)
   }
 
   static func privateHost(_ host: String) -> Bool {
@@ -37,6 +49,72 @@ struct MetadataPair: Codable, Equatable, Sendable {
 
   static func hash(_ string: String) -> Bool {
     string.utf8.count == 64 && string.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+  }
+}
+
+struct MetadataPairingID {
+  let host: String
+  let pin: String
+
+  init?(code: String) {
+    let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard code.hasPrefix("TT14P.") else { return nil }
+    let fields = code.dropFirst(6).split(separator: ":", omittingEmptySubsequences: false)
+    guard fields.count == 3, fields[1] == String(MetadataPair.port),
+          MetadataPair.privateHost(String(fields[0])), MetadataPair.hash(String(fields[2])) else { return nil }
+    host = String(fields[0])
+    pin = String(fields[2])
+  }
+
+  static func validPIN(_ pin: String) -> Bool {
+    pin.utf8.count == 4 && pin.utf8.allSatisfy { (48...57).contains($0) }
+  }
+}
+
+struct MetadataEndpointHint {
+  private var session: UUID?
+  private(set) var host: String?
+  private(set) var serverStatus: String?
+
+  mutating func update(session: UUID, host: String?, port: Int?, status: String?) -> Bool {
+    let next = host.flatMap {
+      MetadataPair.privateHost($0) && (port == nil || port == MetadataPair.port) ? $0 : nil
+    }
+    let changed = self.session != session || self.host != next || serverStatus != status
+    self.session = session
+    self.host = next
+    serverStatus = status
+    return changed
+  }
+
+  func candidates(savedHost: String) -> [String] {
+    if let host, host != savedHost { return [host, savedHost] }
+    return [savedHost]
+  }
+}
+
+enum MetadataReachability: Equatable {
+  case pairingRequired, noWiFi, checking, connected, permissionDenied, authenticationFailed, unreachable
+
+  static func failure(_ error: Error) -> Self {
+    switch error {
+    case MetadataError.permissionDenied: return .permissionDenied
+    case MetadataError.unauthorized, MetadataError.identityMismatch, MetadataError.pairingClosed:
+      return .authenticationFailed
+    default: return .unreachable
+    }
+  }
+
+  var title: String {
+    switch self {
+    case .pairingRequired: return "Pairing required"
+    case .noWiFi: return "Wi-Fi unavailable"
+    case .checking: return "Checking Samsung…"
+    case .connected: return "Samsung connected"
+    case .permissionDenied: return "Local Network access denied"
+    case .authenticationFailed: return "Authentication failed"
+    case .unreachable: return "Samsung unreachable"
+    }
   }
 }
 

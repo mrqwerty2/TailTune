@@ -24,6 +24,7 @@ internal class PlaybackEngine(
     private val fetchRemote: (RemoteSong, (Result<File>) -> Unit) -> Unit,
     private val networkStatus: () -> SamsungNetworkStatus?,
     private val metadataHost: () -> String?,
+    private val metadataStatus: () -> String,
 ) : AutoCloseable {
     private val thread = HandlerThread("TailTune-Player").apply { start() }
     private val handler = Handler(thread.looper)
@@ -446,7 +447,8 @@ internal class PlaybackEngine(
         val device = JSONObject().put("name", android.os.Build.MODEL)
             .put("navidromeOnline", navidromeOnline)
             .put("appVersion", BuildConfig.VERSION_NAME)
-        metadataHost()?.let { device.put("metadataHost", it) }
+        metadataHost()?.let { device.put("metadataHost", it).put("metadataPort", MetadataHttp.PORT) }
+        device.put("metadataServerStatus", metadataStatus())
         battery.read().addTo(device)
         networkStatus()?.addTo(device)
         JSONObject()

@@ -30,22 +30,6 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509ExtendedKeyManager
 import javax.security.auth.x500.X500Principal
 
-internal class MetadataPairing(context: Context) {
-    private val settings = context.getSharedPreferences("metadata_pairing", Context.MODE_PRIVATE)
-    val token: String? get() = settings.getString("token", null)
-    var endpoint: String?
-        get() = settings.getString("endpoint", null)
-        set(value) { settings.edit().putString("endpoint", value).apply() }
-    fun rotate() {
-        val random = ByteArray(32).also(SecureRandom()::nextBytes)
-        val encoded = android.util.Base64.encodeToString(random, android.util.Base64.URL_SAFE or
-            android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
-        settings.edit().putString("token", encoded).apply()
-    }
-    fun disable() { settings.edit().remove("token").remove("endpoint").apply() }
-    fun code(): String? = token?.let { secret -> endpoint?.let { "TT14.$it.$secret" } }
-}
-
 internal class MetadataServer(
     private val context: Context,
     library: MusicLibrary,
@@ -54,6 +38,7 @@ internal class MetadataServer(
 ) : AutoCloseable {
     private data class Interface(val address: Inet4Address, val prefix: Int)
     private val pairing = MetadataPairing(context)
+    private val window = MetadataPairingWindow(SystemClock::elapsedRealtime)
     private val catalog = MetadataCatalog(library)
     private val artwork = MetadataArtwork(File(context.filesDir, "metadata-artwork"), loadCover)
     private val lifecycle = Executors.newSingleThreadScheduledExecutor()
@@ -67,14 +52,35 @@ internal class MetadataServer(
     private var bound: Interface? = null
     private var identity: Pair<SSLContext, String>? = null
 
-    init { pairing.endpoint = null }
+    init {
+        pairing.endpoint = null
+        pairing.status = if (pairing.token == null) "disabled" else "starting"
+    }
+
+    val status: String get() = pairing.status
+
+    fun openPairingWindow() {
+        if (pairing.hasPIN && pairing.token != null) window.open()
+        refresh()
+    }
+
+    fun closePairingWindow() = window.close()
+
+    private fun publishStatus(value: String) {
+        if (pairing.status == value) return
+        pairing.status = value
+        if (!closed) changed()
+    }
 
     fun refresh() {
         if (closed || pairing.token == null && listener == null ||
             !refreshPending.compareAndSet(false, true)) return
         runCatching { lifecycle.execute {
             refreshPending.set(false)
-            if (!closed) runCatching { reconcile() }.onFailure { stopListener() }
+            if (!closed) runCatching { reconcile() }.onFailure {
+                stopListener()
+                if (!closed) publishStatus("listenFailed")
+            }
         } }
     }
 
@@ -82,7 +88,12 @@ internal class MetadataServer(
         val next = if (pairing.token != null) localInterface() else null
         if (next == bound && listener?.isClosed == false) return
         stopListener()
-        if (next == null || closed) return
+        if (closed) return
+        if (next == null) {
+            if (pairing.token == null) window.close()
+            publishStatus(if (pairing.token == null) "disabled" else "noAddress")
+            return
+        }
         val (tls, pin) = identity ?: tlsIdentity().also { identity = it }
         val server = tls.serverSocketFactory.createServerSocket() as SSLServerSocket
         try {
@@ -101,6 +112,7 @@ internal class MetadataServer(
                 host = address
                 pairing.endpoint = "$address:${MetadataHttp.PORT}:$pin"
             }
+            pairing.status = "listening"
             changed()
             Thread({ accept(server, next) }, "TailTune-Metadata-Listener").apply { isDaemon = true; start() }
         } catch (error: Exception) {
@@ -152,6 +164,7 @@ internal class MetadataServer(
             }
         } catch (_: java.io.IOException) {
             runCatching { server.close() }
+            if (listener === server) refresh()
         }
     }
 
@@ -160,6 +173,17 @@ internal class MetadataServer(
         socket.startHandshake()
         val request = MetadataHttp.request(socket.inputStream.buffered(), SystemClock::elapsedRealtime)
             ?: return respond(socket, 400)
+        if (request.path == "/v1/pair" && request.method == "POST") {
+            val attempt = request.authorization?.takeIf { it.startsWith("TailTune-PIN ") }?.removePrefix("TailTune-PIN ")
+            val token = pairing.token ?: return respond(socket, 401)
+            return when (window.authorize { attempt != null && pairing.matches(attempt) && token == pairing.token }) {
+                MetadataPairingWindow.Result.CLOSED -> respond(socket, 429)
+                MetadataPairingWindow.Result.INVALID -> respond(socket, 401)
+                MetadataPairingWindow.Result.ACCEPTED ->
+                    respond(socket, 200, token.toByteArray(Charsets.US_ASCII), "text/plain")
+            }
+        }
+        if (request.method != "GET") return respond(socket, 400)
         if (!MetadataHttp.authorized(pairing.token, request.authorization)) return respond(socket, 401)
         val route = MetadataHttp.route(request.path) ?: return respond(socket, 404)
         val index = catalog.index()
@@ -190,6 +214,7 @@ internal class MetadataServer(
             400 -> "Bad Request"
             401 -> "Unauthorized"
             409 -> "Conflict"
+            429 -> "Too Many Requests"
             else -> "Not Found"
         }
         val headers = "HTTP/1.1 $status $reason\r\nConnection: close\r\nCache-Control: no-store\r\n" +
@@ -215,21 +240,25 @@ internal class MetadataServer(
 
     override fun close() {
         closed = true
+        window.close()
         stopListener()
         lifecycle.shutdownNow()
         workers.shutdownNow()
     }
 
     private fun tlsIdentity(): Pair<SSLContext, String> {
-        val alias = "tailtune-local-metadata-tls-v1"
+        // Existing entries cannot gain the raw RSA authorizations used by Android TLS.
+        // Leave the old key intact and issue a new local certificate for this listener.
+        val alias = "tailtune-local-metadata-tls-v2"
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (!store.containsAlias(alias)) {
             KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore").apply {
                 initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_DECRYPT)
                     .setKeySize(2048)
-                    .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
+                    .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256,
+                        KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
                     .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1, KeyProperties.SIGNATURE_PADDING_RSA_PSS)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_PKCS1)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE, KeyProperties.ENCRYPTION_PADDING_RSA_PKCS1)
                     .setCertificateSubject(X500Principal("CN=TailTune Local Metadata"))
                     .build())
                 generateKeyPair()

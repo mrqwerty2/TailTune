@@ -12,6 +12,7 @@ internal class SamsungNetworkMonitor(
     private val manager: ConnectivityManager?,
     private val handler: Handler,
     private val changed: () -> Unit,
+    private val topologyChanged: () -> Unit = {},
 ) : AutoCloseable {
     private val tracker = NetworkAvailabilityTracker<Network>()
     private var started = false
@@ -61,10 +62,15 @@ internal class SamsungNetworkMonitor(
             publish()
         }
 
+        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
+            if (started) topologyChanged()
+        }
+
         override fun onLost(network: Network) {
             if (!started) return
             tracker.localLost(network)
             publish()
+            topologyChanged()
         }
     }
 

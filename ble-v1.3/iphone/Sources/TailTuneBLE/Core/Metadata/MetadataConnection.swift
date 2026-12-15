@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import Security
 
 enum MetadataKeychain {
@@ -42,6 +43,9 @@ func metadataHash(_ data: Data) -> String {
 
 private final class MetadataTrust: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   let pin: String
+  private let lock = NSLock()
+  private var rejected = false
+  var rejectedIdentity: Bool { lock.withLock { rejected } }
 
   init(pin: String) { self.pin = pin }
 
@@ -53,6 +57,7 @@ private final class MetadataTrust: NSObject, URLSessionTaskDelegate, @unchecked 
           let trust = challenge.protectionSpace.serverTrust,
           let certificate = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
           metadataHash(SecCertificateCopyData(certificate) as Data) == pin else {
+      lock.withLock { rejected = true }
       completionHandler(.cancelAuthenticationChallenge, nil)
       return
     }
@@ -68,11 +73,19 @@ private final class MetadataTrust: NSObject, URLSessionTaskDelegate, @unchecked 
 }
 
 final class MetadataConnection {
-  private let pair: MetadataPair
+  private let host: String
+  private let authorization: String
+  private let trust: MetadataTrust
   private let session: URLSession
 
-  init(pair: MetadataPair) {
-    self.pair = pair
+  convenience init(pair: MetadataPair) {
+    self.init(host: pair.host, pin: pair.pin, authorization: "Bearer \(pair.token)")
+  }
+
+  init(host: String, pin: String, authorization: String) {
+    self.host = host
+    self.authorization = authorization
+    trust = MetadataTrust(pin: pin)
     let configuration = URLSessionConfiguration.ephemeral
     configuration.allowsCellularAccess = false
     configuration.timeoutIntervalForRequest = 12
@@ -80,25 +93,35 @@ final class MetadataConnection {
     configuration.httpShouldSetCookies = false
     configuration.httpMaximumConnectionsPerHost = 1
     configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
-    session = URLSession(configuration: configuration, delegate: MetadataTrust(pin: pair.pin), delegateQueue: nil)
+    session = URLSession(configuration: configuration, delegate: trust, delegateQueue: nil)
   }
 
   func close() { session.invalidateAndCancel() }
 
-  func get(_ path: String, limit: Int, etag: String? = nil) async throws -> (Int, Data) {
-    guard MetadataPair.privateHost(pair.host),
-          let url = URL(string: "https://\(pair.host):\(MetadataPair.port)\(path)") else {
+  func get(_ path: String, limit: Int, etag: String? = nil, method: String = "GET") async throws -> (Int, Data) {
+    guard MetadataPair.privateHost(host),
+          let url = URL(string: "https://\(host):\(MetadataPair.port)\(path)") else {
       throw MetadataError.unavailable
     }
     var request = URLRequest(url: url)
-    request.setValue("Bearer \(pair.token)", forHTTPHeaderField: "Authorization")
+    request.httpMethod = method
+    request.setValue(authorization, forHTTPHeaderField: "Authorization")
     if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-    let (bytes, response) = try await session.bytes(for: request)
+    let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+    do {
+      (bytes, response) = try await session.bytes(for: request)
+    } catch {
+      try Task.checkCancellation()
+      if trust.rejectedIdentity { throw MetadataError.identityMismatch }
+      if await Self.localNetworkDenied(host: host) { throw MetadataError.permissionDenied }
+      throw error
+    }
     guard let response = response as? HTTPURLResponse else { throw MetadataError.invalidData }
     switch response.statusCode {
     case 304, 404: return (response.statusCode, Data())
     case 401: throw MetadataError.unauthorized
     case 409: throw MetadataError.changed
+    case 429: throw MetadataError.pairingClosed
     case 200: break
     default: throw MetadataError.unavailable
     }
@@ -112,5 +135,47 @@ final class MetadataConnection {
     guard response.expectedContentLength < 0 || Int64(data.count) == response.expectedContentLength
     else { throw MetadataError.invalidData }
     return (200, data)
+  }
+
+  private static func localNetworkDenied(host: String) async -> Bool {
+    // Apple exposes this reason on a connection's path, not on the general Wi-Fi monitor.
+    await withCheckedContinuation { continuation in
+      let queue = DispatchQueue(label: "TailTune Local Network permission")
+      let connection = NWConnection(host: NWEndpoint.Host(host), port: 48332, using: .tcp)
+      let result = PermissionProbe(connection: connection, continuation: continuation)
+      connection.stateUpdateHandler = { [weak result] state in
+        guard let result else { return }
+        switch state {
+        case .waiting:
+          if result.connection.currentPath?.unsatisfiedReason == .localNetworkDenied {
+            result.finish(denied: true)
+          }
+        case .ready, .failed, .cancelled:
+          result.finish(denied: false)
+        default: break
+        }
+      }
+      queue.asyncAfter(deadline: .now() + 2) { result.finish(denied: false) }
+      connection.start(queue: queue)
+    }
+  }
+}
+
+private final class PermissionProbe: @unchecked Sendable {
+  let connection: NWConnection
+  private var continuation: CheckedContinuation<Bool, Never>?
+
+  init(connection: NWConnection, continuation: CheckedContinuation<Bool, Never>) {
+    self.connection = connection
+    self.continuation = continuation
+  }
+
+  // Both the deadline and the connection callback run on the same serial queue.
+  func finish(denied: Bool) {
+    guard let continuation else { return }
+    self.continuation = nil
+    connection.stateUpdateHandler = nil
+    connection.cancel()
+    continuation.resume(returning: denied)
   }
 }

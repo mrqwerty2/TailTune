@@ -15,7 +15,7 @@ internal object MetadataHttp {
         data class Art(val id: String) : Route
     }
 
-    data class Request(val path: String, val authorization: String?, val etag: String?)
+    data class Request(val method: String, val path: String, val authorization: String?, val etag: String?)
 
     fun request(input: InputStream, now: () -> Long): Request? {
         val deadline = now() + 4000
@@ -30,7 +30,8 @@ internal object MetadataHttp {
             if (matched == end.size) {
                 val lines = bytes.toByteArray().toString(Charsets.US_ASCII).split("\r\n")
                 val first = lines.first().split(' ')
-                if (first.size != 3 || first[0] != "GET" || first[2] != "HTTP/1.1") return null
+                if (first.size != 3 || first[2] != "HTTP/1.1") return null
+                if (first[0] != "GET" && !(first[0] == "POST" && first[1] == "/v1/pair")) return null
                 val headers = mutableMapOf<String, String>()
                 for (line in lines.drop(1).takeWhile { it.isNotEmpty() }) {
                     val separator = line.indexOf(':')
@@ -39,7 +40,7 @@ internal object MetadataHttp {
                     if (headers.put(name, line.substring(separator + 1).trim()) != null) return null
                 }
                 if ("transfer-encoding" in headers || headers["content-length"]?.let { it != "0" } == true) return null
-                return Request(first[1], headers["authorization"], headers["if-none-match"])
+                return Request(first[0], first[1], headers["authorization"], headers["if-none-match"])
             }
         }
         return null

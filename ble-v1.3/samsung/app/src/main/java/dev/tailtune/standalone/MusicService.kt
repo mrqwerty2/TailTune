@@ -89,15 +89,13 @@ class MusicService : Service() {
             secrets.load()?.let { NavidromeClient(it).cover(id) }
         }, changed = statePublisher::changed)
         networkMonitor = SamsungNetworkMonitor(
-            getSystemService(ConnectivityManager::class.java), mainHandler, {
-                statePublisher.changed()
-                metadata.refresh()
-            },
+            getSystemService(ConnectivityManager::class.java), mainHandler,
+            changed = statePublisher::changed, topologyChanged = metadata::refresh,
         )
         engine = PlaybackEngine(
             this, library, changed = statePublisher::changed, fetchRemote = ::fetchRemote,
             networkStatus = { networkMonitor.status },
-            metadataHost = { metadata.host },
+            metadataHost = { metadata.host }, metadataStatus = { metadata.status },
         )
         networkMonitor.start()
         initBle()
@@ -150,6 +148,8 @@ class MusicService : Service() {
         if (alreadyRunning && intent?.action == ACTION_START) reconcileBle()
         when (intent?.action) {
             ACTION_METADATA -> metadata.refresh()
+            ACTION_METADATA_ARM -> metadata.openPairingWindow()
+            ACTION_METADATA_DISARM -> metadata.closePairingWindow()
             ACTION_SYNC -> syncNavidrome()
             ACTION_DOWNLOAD -> downloadBatch(intent.getIntExtra(EXTRA_COUNT, 25).coerceIn(1, 100), null)
             ACTION_DOWNLOAD_PLAYLIST -> downloadBatch(10000, intent.getStringExtra(EXTRA_ID))
@@ -397,6 +397,8 @@ class MusicService : Service() {
         const val ACTION_BOOT = "dev.tailtune.standalone.BOOT"
         const val ACTION_START = "dev.tailtune.standalone.START"
         const val ACTION_STOP = "dev.tailtune.standalone.STOP"
+        const val ACTION_METADATA_ARM = "dev.tailtune.standalone.METADATA_ARM"
+        const val ACTION_METADATA_DISARM = "dev.tailtune.standalone.METADATA_DISARM"
         const val ACTION_METADATA = "dev.tailtune.standalone.METADATA"
         const val ACTION_SYNC = "dev.tailtune.standalone.SYNC_NAVIDROME"
         const val ACTION_DOWNLOAD = "dev.tailtune.standalone.DOWNLOAD_NAVIDROME"

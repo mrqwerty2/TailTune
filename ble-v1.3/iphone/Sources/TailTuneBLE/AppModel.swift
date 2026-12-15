@@ -155,7 +155,7 @@ final class AppModel: ObservableObject {
   private func applySnapshot(_ value: Snapshot, sessionID: UUID) {
     guard let session = ble.readySession, session.id == sessionID else { return }
     snapshot = value
-    metadata.updateBLEHost(value.device?.metadataHost)
+    metadata.updateBLEEndpoint(value.device, session: sessionID)
     if let track = value.playback.current, track != lastTrack {
       lastTrack = track
       if let data = try? JSONEncoder().encode(track) {

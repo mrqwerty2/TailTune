@@ -5,10 +5,10 @@ import Network
 
 @MainActor
 final class MetadataSync: ObservableObject {
-  @Published private(set) var automatic = UserDefaults.standard.bool(forKey: "automaticWiFiMetadata")
+  @Published private(set) var automatic = UserDefaults.standard.object(forKey: "automaticWiFiMetadata") as? Bool ?? true
   @Published private(set) var snapshot: MetadataSnapshot?
   @Published private(set) var paired = false
-  @Published private(set) var reachable = false
+  @Published private(set) var reachability: MetadataReachability = .pairingRequired
   @Published private(set) var hasWiFi = false
   @Published private(set) var progress: String?
   @Published private(set) var notice: String?
@@ -19,12 +19,14 @@ final class MetadataSync: ObservableObject {
   private let disk: MetadataDisk
   private let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
   private var pair = MetadataKeychain.load()
-  private var hostHint: String?
+  private var endpoint = MetadataEndpointHint()
   private var foreground = false
-  private var lastAttempt = Date.distantPast
   private var task: Task<Void, Never>?
   private var libraryRefresh: Task<Void, Never>?
   private var refreshAfterCurrent = false
+  private var isPairing = false
+  private var retry: Task<Void, Never>?
+  private var retryCount = 0
   private var connection: MetadataConnection?
   private var missingArtwork: [String: Date] = [:]
 
@@ -32,6 +34,7 @@ final class MetadataSync: ObservableObject {
     let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     disk = MetadataDisk(root: base.appendingPathComponent("TailTune/metadata-v1", isDirectory: true))
     paired = pair != nil
+    if paired { reachability = .noWiFi }
     monitor.pathUpdateHandler = { [weak self] path in
       let available = path.status == .satisfied
       Task { @MainActor in self?.wifiChanged(available) }
@@ -48,9 +51,10 @@ final class MetadataSync: ObservableObject {
 
   func setForeground(_ active: Bool) {
     foreground = active
-    if active { autoSync() }
+    if active { recheck() }
     else {
       libraryRefresh?.cancel()
+      retry?.cancel()
       refreshAfterCurrent = false
       cancelSync()
     }
@@ -59,23 +63,30 @@ final class MetadataSync: ObservableObject {
   func setAutomatic(_ enabled: Bool) {
     automatic = enabled
     UserDefaults.standard.set(enabled, forKey: "automaticWiFiMetadata")
-    if enabled { autoSync(force: true) }
+    if enabled { recheck() }
   }
 
   private func wifiChanged(_ available: Bool) {
-    guard available != hasWiFi else { return }
     hasWiFi = available
-    if available { autoSync(force: true) }
+    guard paired else { return }
+    if available { recheck() }
     else {
-      reachable = false
+      retry?.cancel()
+      refreshAfterCurrent = false
+      reachability = .noWiFi
+      notice = nil
       cancelSync()
     }
   }
 
-  func updateBLEHost(_ host: String?) {
-    guard let host, MetadataPair.privateHost(host), hostHint != host else { return }
-    hostHint = host
-    autoSync(force: Date().timeIntervalSince(lastAttempt) >= 30)
+  func updateBLEEndpoint(_ device: DeviceInfo?, session: UUID) {
+    let previous = endpoint.host
+    guard endpoint.update(
+      session: session, host: device?.metadataHost, port: device?.metadataPort,
+      status: device?.metadataServerStatus
+    ) else { return }
+    recheck()
+    if previous != endpoint.host && refreshAfterCurrent && paired && !isPairing { cancelSync() }
   }
 
   func libraryChanged() {
@@ -83,48 +94,88 @@ final class MetadataSync: ObservableObject {
     libraryRefresh?.cancel()
     libraryRefresh = Task { [weak self] in
       do { try await Task.sleep(for: .seconds(3)) } catch { return }
-      guard let self, self.foreground, self.automatic, self.hasWiFi else { return }
-      if self.task == nil { self.autoSync(force: true) }
-      else { self.refreshAfterCurrent = true }
+      self?.recheck()
     }
   }
 
-  private func autoSync(force: Bool = false) {
-    guard automatic, foreground, hasWiFi,
-          force || Date().timeIntervalSince(lastAttempt) >= 600 else { return }
+  private func recheck() {
+    guard foreground, hasWiFi, pair != nil, !isPairing else { return }
+    retry?.cancel()
+    retryCount = 0
+    if task != nil { refreshAfterCurrent = true }
+    else { startSync(manual: false) }
+  }
+
+  func retryConnection() {
+    retry?.cancel()
+    retryCount = 0
     startSync(manual: false)
   }
 
-  func pairWithCode(_ code: String) {
+  func pairWithCode(_ code: String, pin: String) {
     guard task == nil else { return }
-    guard let value = MetadataPair(code: code) else {
-      notice = "Enter the pairing code from TailTune on Samsung."
-      return
+    if let candidate = MetadataPair(code: code) {
+      beginPairing { candidate }
+    } else if let identity = MetadataPairingID(code: code), MetadataPairingID.validPIN(pin) {
+      beginPairing {
+        let client = MetadataConnection(host: identity.host, pin: identity.pin, authorization: "TailTune-PIN \(pin)")
+        self.connection = client
+        defer { client.close() }
+        let (status, response) = try await client.get("/v1/pair", limit: 64, method: "POST")
+        guard status == 200, let token = String(data: response, encoding: .ascii),
+              let candidate = MetadataPair(host: identity.host, pin: identity.pin, token: token)
+        else { throw MetadataError.invalidData }
+        return candidate
+      }
+    } else {
+      notice = "Enter Samsung’s connection ID and four-digit PIN, or its private pairing code."
     }
-    do {
-      try MetadataKeychain.save(value)
-      hostHint = nil
-      missingArtwork.removeAll()
-      pair = value
-      paired = true
-      reachable = false
-      startSync(manual: true)
-    } catch {
-      notice = "Could not save Wi-Fi pairing."
+  }
+
+  private func beginPairing(_ getCandidate: @escaping () async throws -> MetadataPair) {
+    isPairing = true
+    reachability = .checking
+    progress = "Verifying pairing…"
+    notice = nil
+    task = Task {
+      defer {
+        isPairing = false
+        if Task.isCancelled && !paired { reachability = .pairingRequired }
+        finishCheck()
+      }
+      do {
+        let candidate = try await getCandidate()
+        let (verified, manifest, client) = try await connect(candidate)
+        try Task.checkCancellation()
+        var peer = verified
+        peer.preserveCache(from: pair)
+        try MetadataKeychain.save(peer)
+        pair = peer
+        paired = true
+        missingArtwork.removeAll()
+        reachability = .connected
+        await syncAfterConnection(manifest, client: client, authority: peer.cacheAuthority, manual: true)
+      } catch {
+        if !Task.isCancelled { showFailure(error, pairing: true) }
+      }
+      await updateStats()
     }
   }
 
   func forgetPairing() {
     guard task == nil else { return }
     guard MetadataKeychain.forget() else { notice = "Could not remove pairing."; return }
+    retry?.cancel()
     pair = nil
     paired = false
-    hostHint = nil
-    reachable = false
+    reachability = .pairingRequired
     notice = nil
   }
 
-  func syncNow() { startSync(manual: true) }
+  func syncNow() {
+    retry?.cancel()
+    startSync(manual: true)
+  }
 
   private func cancelSync() {
     task?.cancel()
@@ -133,52 +184,116 @@ final class MetadataSync: ObservableObject {
 
   private func startSync(manual: Bool) {
     guard task == nil, let pair else { return }
-    lastAttempt = Date()
+    reachability = .checking
     progress = "Connecting…"
     notice = nil
     task = Task {
-      defer {
-        connection?.close()
-        connection = nil
-        task = nil
-        progress = nil
-        if refreshAfterCurrent {
-          refreshAfterCurrent = false
-          autoSync(force: true)
-        }
-      }
+      defer { finishCheck() }
       do {
         let (peer, manifest, client) = try await connect(pair)
-        reachable = true
+        try Task.checkCancellation()
+        retryCount = 0
+        reachability = .connected
         if peer.host != pair.host {
           try? MetadataKeychain.save(peer)
           self.pair = peer
         }
-        do {
-          try await syncCatalog(manifest, client: client, authority: peer.pin)
-        } catch MetadataError.changed {
-          let fresh = try await readManifest(client)
-          try await syncCatalog(fresh, client: client, authority: peer.pin)
+        if manual || automatic {
+          await syncAfterConnection(manifest, client: client, authority: peer.cacheAuthority, manual: manual)
         }
-        let moreArtwork = try await syncArtwork(client, limit: manual ? 180 : 65)
-        notice = moreArtwork ? "Metadata is current. More artwork is available on the next sync."
-          : "Metadata is up to date."
       } catch {
         if !Task.isCancelled {
-          reachable = false
-          if case MetadataError.unauthorized = error {
-            notice = "Wi-Fi pairing was revoked. Get a new code from Samsung."
-          } else {
-            notice = "Sync paused. Check Wi-Fi, Local Network permission and Samsung. Cached metadata is available."
-          }
+          showFailure(error)
+          if reachability == .unreachable { scheduleRetry() }
         }
       }
       await updateStats()
     }
   }
 
+  private func finishCheck() {
+    connection?.close()
+    connection = nil
+    task = nil
+    progress = nil
+    if refreshAfterCurrent {
+      refreshAfterCurrent = false
+      recheck()
+    }
+  }
+
+  private func scheduleRetry() {
+    let delays = [2, 6, 15]
+    guard foreground, hasWiFi, retryCount < delays.count else { return }
+    let delay = delays[retryCount]
+    retryCount += 1
+    retry?.cancel()
+    retry = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+      guard let self, self.foreground, self.hasWiFi else { return }
+      self.startSync(manual: false)
+    }
+  }
+
+  private func showFailure(_ error: Error, pairing: Bool = false) {
+    reachability = .failure(error)
+    switch error {
+    case MetadataError.permissionDenied:
+      notice = "Allow Local Network access for TailTune in iPhone Settings, then tap Retry Connection."
+    case MetadataError.pairingClosed:
+      notice = "Open Pair with PIN on Samsung. If the window is locked, wait five minutes."
+    case MetadataError.identityMismatch:
+      notice = "The server could not prove its identity. Check Samsung’s current connection ID before pairing again."
+    case MetadataError.unauthorized:
+      notice = pairing ? "Check the PIN or private code on Samsung and try again."
+        : "Samsung rejected the saved credential. Pair again from Samsung."
+    default:
+      if reachability == .unreachable, !hasWiFi {
+        reachability = .noWiFi
+        notice = "Connect your iPhone to a local Wi-Fi network that can reach Samsung."
+        return
+      }
+      switch endpoint.serverStatus {
+      case "noAddress": notice = "Connect Samsung to local Wi-Fi or enable a supported hotspot."
+      case "disabled": notice = "Enable Wi-Fi Metadata on Samsung and check the saved pairing."
+      case "listenFailed": notice = "Samsung could not open port 48332. Check its Wi-Fi Metadata screen and retry."
+      default: notice = "Check that TailTune is running on Samsung and that Wi-Fi allows the phones to reach each other. Cached metadata remains available."
+      }
+    }
+  }
+
+  private func syncAfterConnection(
+    _ manifest: MetadataManifest, client: MetadataConnection, authority: String, manual: Bool
+  ) async {
+    do {
+      try await fetchMetadata(manifest, client: client, authority: authority, manual: manual)
+    } catch {
+      guard !Task.isCancelled else { return }
+      if MetadataReachability.failure(error) == .authenticationFailed
+          || MetadataReachability.failure(error) == .permissionDenied {
+        showFailure(error)
+      } else {
+        notice = "Sync paused. Use Sync Metadata Now to retry. Cached metadata and artwork remain available."
+      }
+    }
+  }
+
+  private func fetchMetadata(
+    _ manifest: MetadataManifest, client: MetadataConnection, authority: String, manual: Bool
+  ) async throws {
+    do {
+      try await syncCatalog(manifest, client: client, authority: authority)
+    } catch MetadataError.changed {
+      let fresh = try await readManifest(client)
+      try await syncCatalog(fresh, client: client, authority: authority)
+    }
+    let moreArtwork = try await syncArtwork(client, limit: manual ? 180 : 65)
+    notice = moreArtwork ? "Metadata is current. More artwork is available on the next sync."
+      : "Metadata is up to date."
+  }
+
   private func connect(_ pair: MetadataPair) async throws -> (MetadataPair, MetadataManifest, MetadataConnection) {
-    let options = hostHint.map { $0 == pair.host ? [pair.host] : [$0, pair.host] } ?? [pair.host]
+    let options = endpoint.candidates(savedHost: pair.host)
     var failure: Error = MetadataError.unavailable
     for host in options {
       try Task.checkCancellation()
@@ -190,7 +305,10 @@ final class MetadataSync: ObservableObject {
         return (peer, try await readManifest(client), client)
       } catch {
         client.close()
-        failure = error
+        if case MetadataError.permissionDenied = error { throw error }
+        if case MetadataError.unauthorized = error { throw error }
+        if case MetadataError.identityMismatch = error { failure = error }
+        else if MetadataReachability.failure(failure) != .authenticationFailed { failure = error }
       }
     }
     throw failure

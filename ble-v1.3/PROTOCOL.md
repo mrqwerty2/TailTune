@@ -39,6 +39,9 @@ Samsung ignores duplicates among the most recent 256 claimed request IDs in each
 
 ## Optional Wi-Fi metadata synchronization
 
-The BLE wire version stays at 1. A snapshot can include `device.metadataHost` as an untrusted IPv4 endpoint hint, and the current track can include `artworkID`. Older clients can ignore both fields. The user establishes Wi-Fi trust by transferring a private pairing code from Samsung. The code supplies the initial address, a TLS certificate SHA-256 pin and a random bearer token. BLE never sends that token or pin.
+The BLE wire version stays at 1. A snapshot can include `device.metadataHost` and `device.metadataPort` as an untrusted IPv4 endpoint hint, `device.metadataServerStatus` for listener diagnostics, and the current track can include `artworkID`. Older clients can ignore both fields. The user establishes Wi-Fi trust by transferring a private pairing code from Samsung. The code supplies the initial address, a TLS certificate SHA-256 pin and a random bearer token. BLE never sends that token or pin.
 
 The locally bound HTTPS server uses port 48332. Authenticated routes are limited to GET `/v1/manifest`, GET `/v1/bucket/{slot}/{sha256}`, and GET `/v1/art/{artworkID}`. The manifest lists 64 content hashes. A bucket version mismatch returns 409. iPhone verifies bucket hashes and installs an atomic catalog revision only after checking that the manifest remains current. Playlist membership is an ordered list and may include duplicate track IDs. Artwork IDs are SHA-256 hashes of Navidrome cover IDs, and artwork responses support conditional refresh by content hash. Navidrome credentials and audio downloads stay on Samsung.
+
+
+For PIN pairing, the connection ID shown on Samsung provides the TLS certificate fingerprint and local endpoint. A user on Samsung opens a limited pairing window. The iPhone sends the four-digit string in the Authorization header on POST `/v1/pair` after verifying the pinned TLS identity. The authenticated TLS response supplies the existing random bearer credential. A PIN grants no access to metadata routes, and BLE carries neither the PIN nor the bearer credential.

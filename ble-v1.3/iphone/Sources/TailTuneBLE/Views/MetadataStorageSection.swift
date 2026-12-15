@@ -1,24 +1,26 @@
 import SwiftUI
+import UIKit
 
 struct MetadataStorageSection: View {
   @EnvironmentObject private var metadata: MetadataSync
   @EnvironmentObject private var model: AppModel
+  @Environment(\.openURL) private var openURL
   @State private var code = ""
+  @State private var pin = ""
   @State private var pairing = false
   @State private var clearing = false
 
-  private var availability: String {
-    if !metadata.paired { return "Pair Samsung" }
-    if !metadata.hasWiFi { return "Wi-Fi unavailable" }
-    if metadata.reachable { return "Samsung reachable" }
-    return "Reachability unverified"
-  }
-
   var body: some View {
     Section("Metadata & Storage") {
-      LabeledContent("Wi-Fi synchronization", value: availability)
+      LabeledContent("Wi-Fi synchronization", value: metadata.reachability.title)
       Toggle("Automatic Wi-Fi metadata sync", isOn: Binding(
         get: { metadata.automatic }, set: metadata.setAutomatic))
+      Button("Retry Connection") { metadata.retryConnection() }
+        .disabled(!metadata.paired || metadata.progress != nil)
+      if metadata.reachability == .permissionDenied,
+         let settings = URL(string: UIApplication.openSettingsURLString) {
+        Button("Open iPhone Settings") { openURL(settings) }
+      }
       Button("Sync Metadata Now") { metadata.syncNow() }
         .disabled(!metadata.paired || metadata.progress != nil)
       if let progress = metadata.progress {
@@ -49,11 +51,12 @@ struct MetadataStorageSection: View {
       if let notice = metadata.notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
     }
     .alert("Pair Samsung for Wi-Fi", isPresented: $pairing) {
-      SecureField("TailTune pairing code", text: $code).textInputAutocapitalization(.never)
-      Button("Pair") { metadata.pairWithCode(code); code = "" }
-      Button("Cancel", role: .cancel) { code = "" }
+      SecureField("Connection ID or private code", text: $code).textInputAutocapitalization(.never)
+      SecureField("PIN (with connection ID)", text: $pin).keyboardType(.numberPad)
+      Button("Pair") { metadata.pairWithCode(code, pin: pin); code = ""; pin = "" }
+      Button("Cancel", role: .cancel) { code = ""; pin = "" }
     } message: {
-      Text("Copy the private pairing code from TailTune on Samsung.")
+      Text("On Samsung, open Pair with PIN to get its connection ID. You can also use Samsung’s private pairing code.")
     }
     .confirmationDialog("Clear cached artwork on this iPhone?", isPresented: $clearing) {
       Button("Clear artwork", role: .destructive) { Task { await metadata.clearArtwork() } }
