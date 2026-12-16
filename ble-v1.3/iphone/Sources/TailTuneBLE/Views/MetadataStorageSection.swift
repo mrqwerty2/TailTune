@@ -5,6 +5,8 @@ struct MetadataStorageSection: View {
   @EnvironmentObject private var metadata: MetadataSync
   @EnvironmentObject private var model: AppModel
   @Environment(\.openURL) private var openURL
+  let pinFocused: FocusState<Bool>.Binding
+  @Binding var pinFrame: CGRect
   @State private var pin = ""
   @State private var clearing = false
   @State private var showDiagnostics = false
@@ -55,7 +57,10 @@ struct MetadataStorageSection: View {
       if metadata.pairingState.showsForm(hasCredential: metadata.paired) {
         SecureField("Samsung pairing PIN", text: $pin)
           .keyboardType(.asciiCapableNumberPad)
+          .focused(pinFocused)
+          .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pinFrame = $0 }
         Button("Pair") {
+          pinFocused.wrappedValue = false
           metadata.pair(with: pin, via: model.ble)
           pin = ""
         }

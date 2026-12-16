@@ -41,58 +41,12 @@ func metadataHash(_ data: Data) -> String {
   SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-private final class MetadataTrust: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-  let host: String
-  let pin: String
-  private let lock = NSLock()
-  private var failure: MetadataError?
-  var trustFailure: MetadataError? { lock.withLock { failure } }
-
-  init(host: String, pin: String) {
-    self.host = host
-    self.pin = pin
-  }
-
-  func urlSession(
-    _ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-  ) {
-    guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-          challenge.protectionSpace.host == host,
-          let trust = challenge.protectionSpace.serverTrust,
-          let certificate = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
-          metadataHash(SecCertificateCopyData(certificate) as Data) == pin else {
-      lock.withLock { failure = .identityMismatch }
-      completionHandler(.cancelAuthenticationChallenge, nil)
-      return
-    }
-    // The out-of-band fingerprint authenticates this leaf across DHCP changes.
-    // Verify that exact self-signed certificate as the only anchor before sending credentials.
-    guard SecTrustSetPolicies(trust, SecPolicyCreateBasicX509()) == errSecSuccess,
-          SecTrustSetAnchorCertificates(trust, [certificate] as CFArray) == errSecSuccess,
-          SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
-          SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
-          SecTrustEvaluateWithError(trust, nil) else {
-      lock.withLock { failure = .tlsTrustFailure }
-      completionHandler(.cancelAuthenticationChallenge, nil)
-      return
-    }
-    completionHandler(.useCredential, URLCredential(trust: trust))
-  }
-
-  func urlSession(
-    _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
-  ) {
-    completionHandler(nil)
-  }
-}
-
+@MainActor
 final class MetadataConnection {
   private let host: String
+  private let pin: String
   private let authorization: String
-  private let trust: MetadataTrust
-  private let session: URLSession
+  private var request: MetadataTLSRequest?
 
   convenience init(pair: MetadataPair) {
     self.init(host: pair.host, pin: pair.pin, authorization: "Bearer \(pair.token)")
@@ -100,105 +54,173 @@ final class MetadataConnection {
 
   init(host: String, pin: String, authorization: String) {
     self.host = host
+    self.pin = pin
     self.authorization = authorization
-    trust = MetadataTrust(host: host, pin: pin)
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.allowsCellularAccess = false
-    configuration.timeoutIntervalForRequest = 12
-    configuration.timeoutIntervalForResource = 22
-    configuration.httpShouldSetCookies = false
-    configuration.httpMaximumConnectionsPerHost = 1
-    configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
-    session = URLSession(configuration: configuration, delegate: trust, delegateQueue: nil)
   }
 
-  func close() { session.invalidateAndCancel() }
+  func close() { request?.cancel() }
 
   func get(
     _ path: String, limit: Int, etag: String? = nil, method: String = "GET", pairingHeaders: [String: String] = [:]
   ) async throws -> (Int, Data) {
-    guard MetadataPair.privateHost(host),
-          let url = URL(string: "https://\(host):\(MetadataPair.port)\(path)") else {
+    guard MetadataPair.privateHost(host), MetadataPair.hash(pin), request == nil else {
       throw MetadataError.unavailable
     }
-    var request = URLRequest(url: url)
-    request.httpMethod = method
-    request.setValue(authorization, forHTTPHeaderField: "Authorization")
-    if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-    for (key, value) in pairingHeaders { request.setValue(value, forHTTPHeaderField: key) }
-    let (bytes, response): (URLSession.AsyncBytes, URLResponse)
-    do {
-      (bytes, response) = try await session.bytes(for: request)
-    } catch {
-      try Task.checkCancellation()
-      if let trustFailure = trust.trustFailure { throw trustFailure }
-      if let tlsError = MetadataConnectionIssue.tls(error) { throw tlsError }
-      if await Self.localNetworkDenied(host: host) { throw MetadataError.permissionDenied }
-      throw error
-    }
-    guard let response = response as? HTTPURLResponse else { throw MetadataError.invalidData }
-    switch response.statusCode {
-    case 304, 404: return (response.statusCode, Data())
+    var headers = [
+      "Host": "\(host):\(MetadataPair.port)", "Connection": "close", "Content-Length": "0",
+      "Accept-Encoding": "identity"
+    ]
+    if !authorization.isEmpty { headers["Authorization"] = authorization }
+    if let etag { headers["If-None-Match"] = etag }
+    for (key, value) in pairingHeaders { headers[key] = value }
+    let message = "\(method) \(path) HTTP/1.1\r\n" +
+      headers.map { "\($0.key): \($0.value)\r\n" }.joined() + "\r\n"
+    let operation = MetadataTLSRequest(host: host, pin: pin, limit: limit)
+    request = operation
+    defer { request = nil }
+    let response = try await operation.send(Data(message.utf8))
+    switch response.status {
+    case 200, 304, 404: return (response.status, response.body)
     case 401: throw MetadataError.unauthorized
     case 403: throw MetadataError.pairingClosed
     case 409: throw MetadataError.changed
-    case 429: throw MetadataConnectionIssue.pairingRejection(
-      window: response.value(forHTTPHeaderField: "X-TailTune-Pairing-State")
-    )
-    case 200: break
+    case 429: throw MetadataConnectionIssue.pairingRejection(window: response.headers["x-tailtune-pairing-state"])
     default: throw MetadataError.unavailable
-    }
-    guard response.expectedContentLength <= Int64(limit) else { throw MetadataError.invalidData }
-    var data = Data()
-    if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
-    for try await byte in bytes {
-      guard data.count < limit else { throw MetadataError.invalidData }
-      data.append(byte)
-    }
-    guard response.expectedContentLength < 0 || Int64(data.count) == response.expectedContentLength
-    else { throw MetadataError.invalidData }
-    return (200, data)
-  }
-
-  private static func localNetworkDenied(host: String) async -> Bool {
-    // Apple exposes this reason on a connection's path, not on the general Wi-Fi monitor.
-    await withCheckedContinuation { continuation in
-      let queue = DispatchQueue(label: "TailTune Local Network permission")
-      let connection = NWConnection(host: NWEndpoint.Host(host), port: 48332, using: .tcp)
-      let result = PermissionProbe(connection: connection, continuation: continuation)
-      connection.stateUpdateHandler = { [weak result] state in
-        guard let result else { return }
-        switch state {
-        case .waiting:
-          if result.connection.currentPath?.unsatisfiedReason == .localNetworkDenied {
-            result.finish(denied: true)
-          }
-        case .ready, .failed, .cancelled:
-          result.finish(denied: false)
-        default: break
-        }
-      }
-      queue.asyncAfter(deadline: .now() + 2) { result.finish(denied: false) }
-      connection.start(queue: queue)
     }
   }
 }
 
-private final class PermissionProbe: @unchecked Sendable {
-  let connection: NWConnection
-  private var continuation: CheckedContinuation<Bool, Never>?
+private final class MetadataTLSRequest: @unchecked Sendable {
+  private let queue = DispatchQueue(label: "TailTune metadata TLS")
+  private let connection: NWConnection
+  private let verification = Verification()
 
-  init(connection: NWConnection, continuation: CheckedContinuation<Bool, Never>) {
-    self.connection = connection
-    self.continuation = continuation
+  private final class Verification: @unchecked Sendable {
+    var failure: MetadataError?
+  }
+  private var result: CheckedContinuation<MetadataHTTPResponse, Error>?
+  private var deadline: DispatchWorkItem?
+  private var cancelled = false
+  private var sent = false
+  private var reader: MetadataHTTPReader
+
+  init(host: String, pin: String, limit: Int) {
+    let tls = NWProtocolTLS.Options()
+    let options = tls.securityProtocolOptions
+    sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)
+    sec_protocol_options_add_tls_application_protocol(options, "http/1.1")
+    reader = MetadataHTTPReader(limit: limit)
+    let verification = self.verification
+    sec_protocol_options_set_verify_block(options, { _, reference, complete in
+      let trust = sec_trust_copy_ref(reference).takeRetainedValue()
+      SecTrustSetPolicies(trust, SecPolicyCreateBasicX509())
+      SecTrustSetNetworkFetchAllowed(trust, false)
+      // The expected certificate comes from remembered credentials or the SRP-bound
+      // BLE bootstrap. An IP address is only a route to that device.
+      guard let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
+            MetadataCertificateIdentity.matches(pin, certificate: SecCertificateCopyData(leaf) as Data) else {
+        verification.failure = .identityMismatch
+        complete(false)
+        return
+      }
+      var anchored: SecTrust?
+      let accepted = SecTrustCreateWithCertificates(leaf, SecPolicyCreateBasicX509(), &anchored) == errSecSuccess
+        && anchored.map {
+          SecTrustSetAnchorCertificates($0, [leaf] as CFArray) == errSecSuccess
+            && SecTrustSetAnchorCertificatesOnly($0, true) == errSecSuccess
+            && SecTrustSetNetworkFetchAllowed($0, false) == errSecSuccess
+            && SecTrustEvaluateWithError($0, nil)
+        } == true
+      if !accepted { verification.failure = .tlsTrustFailure }
+      complete(accepted)
+    }, queue)
+    let parameters = NWParameters(tls: tls)
+    parameters.prohibitedInterfaceTypes = [.cellular]
+    connection = NWConnection(host: NWEndpoint.Host(host), port: 48332, using: parameters)
   }
 
-  // Both the deadline and the connection callback run on the same serial queue.
-  func finish(denied: Bool) {
-    guard let continuation else { return }
-    self.continuation = nil
+  func send(_ message: Data) async throws -> MetadataHTTPResponse {
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        queue.async { [self] in
+          if cancelled { continuation.resume(throwing: CancellationError()); return }
+          result = continuation
+          let timeout = DispatchWorkItem { [weak self] in
+            self?.finish(.failure(URLError(.timedOut)))
+          }
+          deadline = timeout
+          queue.asyncAfter(deadline: .now() + 22, execute: timeout)
+          connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+              guard !self.sent else { return }
+              self.sent = true
+              self.connection.send(content: message, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                if let error { self.finish(.failure(error)) }
+                else { self.receive() }
+              })
+            case .waiting(let error):
+              if self.connection.currentPath?.unsatisfiedReason == .localNetworkDenied {
+                self.finish(.failure(MetadataError.permissionDenied))
+              } else if let error = self.certificateError(error) {
+                self.finish(.failure(error))
+              }
+            case .failed(let error):
+              self.finish(.failure(self.certificateError(error).map { $0 as Error } ?? error))
+            case .cancelled:
+              self.finish(.failure(CancellationError()))
+            default: break
+            }
+          }
+          connection.start(queue: queue)
+        }
+      }
+    } onCancel: {
+      self.cancel()
+    }
+  }
+
+  func cancel() {
+    queue.async { [self] in
+      cancelled = true
+      finish(.failure(CancellationError()))
+    }
+  }
+
+  private func certificateError(_ error: NWError) -> MetadataError? {
+    if let failure = verification.failure { return failure }
+    if case .tls = error { return .tlsTrustFailure }
+    return nil
+  }
+
+  private func receive() {
+    guard result != nil else { return }
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, complete, error in
+      guard let self, self.result != nil else { return }
+      do {
+        if let error { throw error }
+        if let response = try self.reader.append(data ?? Data()) {
+          self.finish(.success(response))
+        } else if complete {
+          self.finish(.failure(MetadataError.invalidData))
+        } else {
+          self.receive()
+        }
+      } catch {
+        self.finish(.failure(error))
+      }
+    }
+  }
+
+  private func finish(_ value: Result<MetadataHTTPResponse, Error>) {
+    guard let continuation = result else { return }
+    result = nil
+    deadline?.cancel()
+    deadline = nil
     connection.stateUpdateHandler = nil
     connection.cancel()
-    continuation.resume(returning: denied)
+    continuation.resume(with: value)
   }
 }

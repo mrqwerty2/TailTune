@@ -3,6 +3,8 @@ import SwiftUI
 struct ConnectionView: View {
   @EnvironmentObject private var model: AppModel
   @State private var refreshingStatus = false
+  @State private var pinFrame = CGRect.null
+  @FocusState private var pinFocused: Bool
 
   private var disconnectLabel: String {
     if model.ble.connectionState.isReady { return "Disconnect and forget" }
@@ -78,7 +80,7 @@ struct ConnectionView: View {
         NavigationLink("Diagnostics") { DiagnosticsView() }
       }
 
-      MetadataStorageSection()
+      MetadataStorageSection(pinFocused: $pinFocused, pinFrame: $pinFrame)
 
       SigningRenewalSection()
 
@@ -88,6 +90,18 @@ struct ConnectionView: View {
         )
         .font(.footnote)
         .foregroundStyle(.secondary)
+      }
+    }
+    .scrollDismissesKeyboard(.interactively)
+    .simultaneousGesture(SpatialTapGesture(coordinateSpace: .global).onEnded { tap in
+      if pinFocused && !pinFrame.contains(tap.location) { pinFocused = false }
+    })
+    .toolbar {
+      ToolbarItemGroup(placement: .keyboard) {
+        if pinFocused {
+          Spacer()
+          Button("Done") { pinFocused = false }
+        }
       }
     }
     .navigationTitle("Bluetooth")

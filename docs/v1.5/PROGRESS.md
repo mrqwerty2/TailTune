@@ -148,3 +148,7 @@ All 51 Android and 86 Swift host tests passed, including the cross-platform SRP 
 ### PIN form availability
 
 The Pair button used shared sync progress, and the repair form disappeared when a saved-credential check changed reachability to Checking. The PIN form now uses its own pairing state and displays the actual blocker. A valid PIN and ready Bluetooth can start pairing without a verified Wi-Fi connection. Explicit re-pairing waits for cancellation of the old check without discarding the saved credential or caches.
+
+### Device certificate and PIN keyboard
+
+The live Samsung negotiated TLS 1.3 and served the same SHA-256 fingerprint it publishes for BLE. Its self-signed leaf validated against itself, and IP hostname verification rejected it because it has no IP subject alternative name. Metadata now uses Network.framework TLS with the exact pinned leaf as its only trust anchor. The Android certificate, PIN, SRP exchange, bearer credential, and cache formats retain their existing paths. Pair and Done dismiss the PIN keyboard, and outside taps and scrolling dismiss it. All 94 Swift tests passed and the complete unsigned iOS app built. Physical iPhone testing remains pending.

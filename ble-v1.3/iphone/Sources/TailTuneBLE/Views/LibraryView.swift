@@ -48,6 +48,7 @@ struct LibraryView: View {
         }
       }
     }
+    .scrollDismissesKeyboard(.interactively)
     .navigationTitle("Library")
     .searchable(text: $model.searchText, prompt: "Search songs")
     .onSubmit(of: .search) { Task { await model.search() } }
