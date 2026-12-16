@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LibraryView: View {
   @EnvironmentObject private var model: AppModel
+  @EnvironmentObject private var metadata: MetadataSync
 
   var body: some View {
     List {
@@ -21,19 +22,20 @@ struct LibraryView: View {
         }
       } else {
         Section("Navidrome playlists") {
-          if model.playlists.isEmpty {
+          if model.visiblePlaylists.isEmpty {
             Text(
               model.ble.connectionState.isReady
                 ? "No playlists found." : "Connect to your Samsung to browse playlists."
             )
             .foregroundStyle(.secondary)
           }
-          ForEach(model.playlists) { playlist in
+          ForEach(model.visiblePlaylists) { playlist in
             NavigationLink {
               PlaylistDetailView(playlist: playlist)
             } label: {
               HStack {
-                Image(systemName: "music.note.list")
+                ArtworkView(id: metadata.playlistArt(playlist), placeholder: "music.note.list")
+                  .frame(width: 42, height: 42)
                 VStack(alignment: .leading) {
                   Text(playlist.name)
                   if let count = playlist.songCount {
@@ -46,11 +48,13 @@ struct LibraryView: View {
         }
       }
     }
+    .scrollDismissesKeyboard(.interactively)
     .navigationTitle("Library")
     .searchable(text: $model.searchText, prompt: "Search songs")
     .onSubmit(of: .search) { Task { await model.search() } }
     .onChange(of: model.searchText) { _, value in
       if value.isEmpty { model.searchResults = [] }
+      else if !model.ble.connectionState.isReady { Task { await model.search() } }
     }
     .refreshable { await model.refreshAll() }
   }
@@ -58,17 +62,24 @@ struct LibraryView: View {
 
 private struct PlaylistDetailView: View {
   @EnvironmentObject private var model: AppModel
+  @EnvironmentObject private var metadata: MetadataSync
   let playlist: Playlist
 
   var body: some View {
     List {
       Section {
+        if let artwork = metadata.playlistArt(playlist) {
+          ArtworkView(id: artwork, placeholder: "music.note.list", cornerRadius: 16)
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: 240)
+            .frame(maxWidth: .infinity)
+        }
         Button {
           Task { await model.playPlaylist(playlist) }
         } label: {
           Label("Play playlist", systemImage: "play.fill")
         }
-        .disabled(model.selectedPlaylistTracks.isEmpty || !model.ble.connectionState.isReady)
+        .disabled(model.visiblePlaylistTracks.isEmpty || !model.ble.connectionState.isReady)
         if model.playlistIsRefreshing {
           HStack(spacing: 8) {
             ProgressView()
@@ -77,7 +88,7 @@ private struct PlaylistDetailView: View {
         }
       }
       Section("Songs") {
-        ForEach(Array(model.selectedPlaylistTracks.enumerated()), id: \.offset) {
+        ForEach(Array(model.visiblePlaylistTracks.enumerated()), id: \.offset) {
           index, track in
           TrackRow(track: track, trailingSystemImage: "text.badge.plus") {
             Task { await model.addToQueue(track) }
@@ -86,11 +97,13 @@ private struct PlaylistDetailView: View {
         }
         if model.playlistHasMore {
           Button("Load more songs") { Task { await model.loadMorePlaylist() } }
-            .disabled(!model.ble.connectionState.isReady)
+            .disabled(!model.ble.connectionState.isReady || model.playlistIsRefreshing)
         }
       }
     }
     .navigationTitle(playlist.name)
     .task { await model.loadPlaylist(playlist) }
+    .refreshable { await model.loadPlaylist(playlist, forceRefresh: true) }
+    .onDisappear { model.closePlaylist(playlist.id) }
   }
 }

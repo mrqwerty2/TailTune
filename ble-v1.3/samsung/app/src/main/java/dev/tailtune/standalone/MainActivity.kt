@@ -22,6 +22,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 
 /** Navidrome-only control center. Cache controls never modify files on the Navidrome server. */
@@ -31,6 +32,7 @@ class MainActivity : Activity() {
     private val muted = Color.rgb(171, 181, 205)
     private val accent = Color.rgb(111, 215, 201)
     private lateinit var status: TextView
+    private lateinit var metadataStatus: TextView
     private lateinit var battery: TextView
     private lateinit var cacheDetail: TextView
     private lateinit var speed: TextView
@@ -55,6 +57,28 @@ class MainActivity : Activity() {
     private val poll = object : Runnable {
         override fun run() {
             val preferences = getSharedPreferences("tailtune_status", MODE_PRIVATE)
+            val pairing = MetadataPairing(this@MainActivity)
+            val listener = when (pairing.status) {
+                "listening" -> pairing.listeningAddress()?.let { "Listening on $it" } ?: "Starting"
+                "listenFailed" -> "Listener failed"
+                "noAddress" -> "No local Wi-Fi address"
+                "starting" -> "Starting"
+                else -> "Disabled"
+            }
+            val attempt = when (pairing.lastPairing) {
+                "open" -> "Window opened"
+                "closed" -> "Window closed"
+                "locked" -> "Wait before retrying"
+                "invalid" -> "PIN rejected"
+                "accepted" -> "Accepted"
+                else -> "None"
+            }
+            val authentication = when (pairing.authentication) {
+                "accepted" -> "Accepted"
+                "rejected" -> "Rejected"
+                else -> "Unchecked"
+            }
+            metadataStatus.text = "$listener\nLast pairing: $attempt\nLast authentication: $authentication"
             status.text = preferences.getString("status", "Start player, save server, then Sync Navidrome")
             val stats = cache.usage()
             cacheDetail.text = "${stats.count} saved tracks  ·  ${formatBytes(stats.bytes)} used  ·  ${formatBytes(stats.freeBytes)} free"
@@ -96,6 +120,73 @@ class MainActivity : Activity() {
         root.addView(label("Samsung player  •  Navidrome library  •  iPhone BLE remote", 12f, muted))
         battery = label("Samsung battery  —", 14f, accent, true)
         root.addView(battery)
+
+        val boot = BootPreferences(this)
+        root.addView(Switch(this).apply {
+            text = "Start on Boot"
+            setTextColor(Color.WHITE)
+            isChecked = boot.enabled
+            setOnCheckedChangeListener { _, enabled -> boot.enabled = enabled }
+        })
+
+        val metadataPairing = MetadataPairing(this)
+        val metadataCard = section(root, "WI-FI METADATA", "Pair the iPhone from Connect → Metadata & Storage")
+        metadataStatus = label("Checking Wi-Fi metadata…", 13f, muted)
+        metadataCard.addView(metadataStatus)
+        metadataCard.addView(button("Set Wi-Fi pairing PIN") {
+            val pin = input("Four to six digits", true).apply {
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                    android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+            }
+            val dialog = AlertDialog.Builder(this).setTitle("Set pairing PIN").setView(pin)
+                .setPositiveButton("Save", null).setNegativeButton("Cancel", null).create()
+            dialog.setOnShowListener {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    if (!isMetadataPIN(pin.text.toString())) {
+                        pin.error = "Enter four to six digits"
+                    } else if (!metadataPairing.configure(pin.text.toString())) {
+                        pin.error = "Could not securely save the PIN"
+                    } else {
+                        startAction(MusicService.ACTION_METADATA_DISARM)
+                        startAction(MusicService.ACTION_METADATA)
+                        dialog.dismiss()
+                    }
+                }
+            }
+            dialog.show()
+        })
+        metadataCard.addView(button("Show Wi-Fi pairing PIN") {
+            metadataPairing.initialize()
+            val pin = metadataPairing.displayedPIN()
+            if (pin == null) {
+                showMetadataMessage("Set your existing PIN again, or generate a new one. Saved remotes remain paired.")
+            } else {
+                val dialog = AlertDialog.Builder(this).setTitle("Wi-Fi pairing PIN")
+                    .setMessage("$pin\n\nEnter this PIN on the connected iPhone.")
+                    .setPositiveButton("Done", null).create()
+                dialog.show()
+            }
+            startAction(MusicService.ACTION_METADATA)
+        })
+        metadataCard.addView(button("Generate a new Wi-Fi PIN") {
+            AlertDialog.Builder(this).setTitle("Generate a new PIN?")
+                .setMessage("Already paired remotes can keep using their saved credentials.")
+                .setPositiveButton("Generate") { _, _ ->
+                    if (metadataPairing.configure(newMetadataPIN())) startAction(MusicService.ACTION_METADATA_DISARM)
+                    else showMetadataMessage("Could not save a new PIN.")
+                }.setNegativeButton("Cancel", null).show()
+        })
+        metadataCard.addView(button("Revoke trusted Wi-Fi remotes") {
+            AlertDialog.Builder(this).setTitle("Revoke trusted Wi-Fi remotes?")
+                .setMessage("Remotes will need the PIN to pair again.")
+                .setPositiveButton("Revoke") { _, _ ->
+                    if (metadataPairing.revokeTrustedDevices()) {
+                        startAction(MusicService.ACTION_METADATA_DISARM)
+                        startAction(MusicService.ACTION_METADATA)
+                    } else showMetadataMessage("Could not revoke paired remotes.")
+                }.setNegativeButton("Cancel", null).show()
+        })
 
         val syncCard = section(root, "NAVIDROME ACCOUNT", "Connect to your private music server")
         server = input("Server URL — https://… or private Tailscale / LAN address")
@@ -192,6 +283,10 @@ class MainActivity : Activity() {
         if (password) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) }
     }
+    private fun showMetadataMessage(message: String) {
+        AlertDialog.Builder(this).setMessage(message).setPositiveButton("OK", null).show()
+    }
+
     private fun button(text: String, kind: Int = 0, action: () -> Unit): Button = Button(this).apply {
         this.text = text; textSize = 13f; isAllCaps = false
         setTextColor(if (kind == 1) bg else Color.WHITE)

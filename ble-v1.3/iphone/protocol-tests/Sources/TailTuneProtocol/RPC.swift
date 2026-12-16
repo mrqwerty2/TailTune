@@ -41,13 +41,14 @@ enum JSONValue: Codable, Equatable, Sendable {
 }
 
 struct TailTuneRPCRequest: Codable, Equatable, Sendable {
+    static let supportedVersion = 1
     let v: Int
     let id: UInt32
     let op: String
     let args: [String: JSONValue]
 
     init(id: UInt32, op: String, args: [String: JSONValue] = [:]) {
-        self.v = 1
+        self.v = Self.supportedVersion
         self.id = id
         self.op = op
         self.args = args

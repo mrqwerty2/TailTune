@@ -5,11 +5,13 @@
 	<key>CFBundleDisplayName</key>
 	<string>TailTune BLE</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.4.0</string>
+	<string>1.5.0</string>
 	<key>CFBundleVersion</key>
-	<string>5</string>
+	<string>6</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Connect to the TailTune player on your Samsung phone to control music over Bluetooth.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Sync your music metadata and artwork from your paired Samsung over your local network.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>

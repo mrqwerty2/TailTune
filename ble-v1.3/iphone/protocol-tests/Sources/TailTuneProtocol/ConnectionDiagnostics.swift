@@ -1,0 +1,1 @@
+../../../Sources/TailTuneBLE/Core/Models/ConnectionDiagnostics.swift

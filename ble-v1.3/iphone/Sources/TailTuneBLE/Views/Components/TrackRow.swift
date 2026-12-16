@@ -1,22 +1,22 @@
 import SwiftUI
 
 struct TrackRow: View {
+  @EnvironmentObject private var metadata: MetadataSync
   let track: Track
   var trailingSystemImage: String? = nil
   var action: (() -> Void)? = nil
 
   var body: some View {
+    let details = metadata.details(track)
     HStack(spacing: 12) {
-      RoundedRectangle(cornerRadius: 8)
-        .fill(.quaternary)
+      ArtworkView(id: details.artworkID)
         .frame(width: 44, height: 44)
-        .overlay { Image(systemName: "music.note").foregroundStyle(.secondary) }
 
       VStack(alignment: .leading, spacing: 3) {
-        Text(track.title)
+        Text(details.title)
           .font(.body.weight(.medium))
           .lineLimit(1)
-        Text([track.artist, track.album].compactMap { $0 }.joined(separator: " • "))
+        Text([details.artist, details.album].compactMap { $0 }.joined(separator: " • "))
           .font(.caption)
           .foregroundStyle(.secondary)
           .lineLimit(1)

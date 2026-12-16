@@ -2,31 +2,45 @@ import SwiftUI
 
 struct PlayerView: View {
   @EnvironmentObject private var model: AppModel
+  @EnvironmentObject private var metadata: MetadataSync
   @State private var dragPosition: Double?
   @State private var volume: Double = 70
+
+  private var track: Track? { model.presentationTrack.map { metadata.details($0) } }
 
   private var playback: PlaybackInfo? { model.snapshot?.playback }
 
   var body: some View {
     ScrollView {
       VStack(spacing: 24) {
-        RoundedRectangle(cornerRadius: 28)
-          .fill(.quaternary)
+        ArtworkView(id: track?.artworkID, cornerRadius: 28)
           .aspectRatio(1, contentMode: .fit)
-          .overlay {
-            Image(systemName: "music.note")
-              .font(.system(size: 72, weight: .light))
-              .foregroundStyle(.secondary)
-          }
           .padding(.top, 12)
 
         VStack(spacing: 5) {
-          Text(playback?.current?.title ?? "Nothing playing")
+          Text(track?.title ?? "Nothing playing")
             .font(.title2.bold())
             .lineLimit(2)
             .multilineTextAlignment(.center)
-          Text(playback?.current?.artist ?? "TailTune")
+          Text(track?.artist ?? "TailTune")
             .foregroundStyle(.secondary)
+          if let track {
+            let release = [track.album, track.year.map(String.init)].compactMap { $0 }
+            if !release.isEmpty {
+              Text(release.joined(separator: " • ")).font(.subheadline).foregroundStyle(.secondary)
+            }
+            let details = [
+              track.discNumber.map { "Disc \($0)" },
+              track.trackNumber.map { "Track \($0)" },
+              track.genre
+            ].compactMap { $0 }
+            if !details.isEmpty {
+              Text(details.joined(separator: " • ")).font(.caption).foregroundStyle(.secondary)
+            }
+          }
+          if track != nil && !model.ble.connectionState.isReady {
+            Text("Last played").font(.caption).foregroundStyle(.secondary)
+          }
         }
 
         VStack(spacing: 6) {
@@ -95,9 +109,7 @@ struct PlayerView: View {
               device.navidromeOnline == false ? "Offline library" : "Library online",
               systemImage: device.navidromeOnline == false ? "icloud.slash" : "icloud")
             Spacer()
-            Label(
-              device.batteryPercent.map { "Samsung \($0)%" } ?? "Samsung battery unavailable",
-              systemImage: device.charging == true ? "battery.100percent.bolt" : "battery.100percent")
+            SamsungBatteryView(showsChargingStatus: false)
           }
           .font(.caption)
           .foregroundStyle(.secondary)
